@@ -1,0 +1,4 @@
+- [GoDBCompare overview](project_godbcompare_overview.md) — what the tool is, architecture, module layout
+- [GoDBCompare policy & Firebird gotchas](project_godbcompare_policy.md) — never-drop rules, what changed, real Firebird quirks found
+- [Test databases & artifacts](reference_godbcompare_test_databases.md) — master/target DB paths, Artefatos comparison files
+- [Workflow feedback](feedback_godbcompare_workflow.md) — validate against real DBs, root-cause don't band-aid, plan→implement→validate loop

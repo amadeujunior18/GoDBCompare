@@ -1,0 +1,15 @@
+# Compiled binaries and local test databases
+/build/*.exe
+/build/testdb/*.fdb
+/build/testdb/*.FDB
+/build/testdb/*.gdb
+/build/testdb/*.GDB
+
+# External comparison artifacts
+/Artefatos/
+
+# OS / Editor temporary files
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
