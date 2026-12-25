@@ -8,7 +8,7 @@ import (
 )
 
 // charsetNames maps RDB$CHARACTER_SET_ID to its name, as read from
-// RDB$CHARACTER_SETS on a live Firebird 2.5 instance (not guessed).
+// RDB$CHARACTER_SETS on a live Firebird 2.5 instance.
 var charsetNames = map[int16]string{
 	0: "NONE", 1: "OCTETS", 2: "ASCII", 3: "UNICODE_FSS", 4: "UTF8",
 	5: "SJIS_0208", 6: "EUCJ_0208", 9: "DOS737", 10: "DOS437", 11: "DOS850",
@@ -23,6 +23,22 @@ var charsetNames = map[int16]string{
 	66: "TIS620", 67: "GBK", 68: "CP943C", 69: "GB18030",
 }
 
+// fallbackCollations resolves common (CharSetID, CollationID) pairs for
+// hand-built unit-test fixtures that do not populate CollationName from
+// RDB$COLLATIONS.
+var fallbackCollations = map[[2]int16]string{
+	{4, 1}:  "UCS_BASIC",
+	{4, 2}:  "UNICODE",
+	{4, 3}:  "UNICODE_CI",
+	{4, 4}:  "UNICODE_CI_AI",
+	{21, 1}: "ISO8859_1",
+	{21, 16}: "PT_BR",
+	{53, 1}: "PXW_INTL",
+	{53, 2}: "PXW_INTL850",
+	{53, 4}: "PXW_SPAN",
+	{53, 6}: "WIN_PTBR",
+}
+
 // quoteIdent renders a Firebird identifier as a quoted identifier, preserving
 // exact case as read from metadata.
 func quoteIdent(name string) string {
@@ -30,7 +46,7 @@ func quoteIdent(name string) string {
 }
 
 // typeParams bundles the type-describing fields shared by schema.Column,
-// schema.Domain and schema.Parameter, so renderType has one implementation.
+// schema.Domain, schema.Parameter and schema.UDFArgument.
 type typeParams struct {
 	FieldType  int16
 	SubType    int16
@@ -42,12 +58,7 @@ type typeParams struct {
 }
 
 // renderType builds the DDL type clause (e.g. "VARCHAR(50) CHARACTER SET
-// WIN1252", "NUMERIC(10,2)", "BIGINT", "BLOB SUB_TYPE 1") for a column,
-// domain or procedure parameter definition. For scaled exact numerics the
-// keyword follows RDB$FIELD_SUB_TYPE (1=NUMERIC, 2=DECIMAL) — the choice
-// matters beyond cosmetics: e.g. NUMERIC(4,1) is stored as SMALLINT but
-// DECIMAL(4,1) as INTEGER, so emitting the wrong keyword makes an ALTER
-// COLUMN TYPE a silent no-op that the diff re-detects on every run.
+// WIN1252", "NUMERIC(10,2)", "BIGINT", "BLOB SUB_TYPE 1", "CSTRING(80)").
 func renderType(t typeParams) string {
 	charLen := t.CharLength
 	if charLen == 0 {
@@ -59,6 +70,8 @@ func renderType(t typeParams) string {
 		return "CHAR(" + itoa(charLen) + ")" + charsetClause(t.CharSetID)
 	case schema.FieldTypeVarchar:
 		return "VARCHAR(" + itoa(charLen) + ")" + charsetClause(t.CharSetID)
+	case schema.FieldTypeCString:
+		return "CSTRING(" + itoa(charLen) + ")" + charsetClause(t.CharSetID)
 	case schema.FieldTypeSmallint:
 		if isExplicitNumeric(t) {
 			return fmt.Sprintf("%s(%d,%d)", scaledNumericKeyword(t.SubType), t.Precision, -t.Scale)
@@ -91,8 +104,6 @@ func renderType(t typeParams) string {
 	}
 }
 
-// scaledNumericKeyword picks NUMERIC vs DECIMAL from RDB$FIELD_SUB_TYPE
-// (1=NUMERIC, 2=DECIMAL; 0/NULL is normalized to 1 by pkg/schema).
 func scaledNumericKeyword(subType int16) string {
 	if subType == 2 {
 		return "DECIMAL"
@@ -100,13 +111,6 @@ func scaledNumericKeyword(subType int16) string {
 	return "NUMERIC"
 }
 
-// isExplicitNumeric reports whether an integer-typed field was declared as
-// NUMERIC/DECIMAL rather than a plain SMALLINT/INTEGER/BIGINT. Scale < 0 is
-// the obvious case, but zero-scale declarations exist too (e.g. NUMERIC(1)
-// stores as SMALLINT with sub_type 1, precision 1, scale 0 — found live on
-// a real master procedure parameter): rendering those as plain SMALLINT
-// produces metadata that never matches master, re-flagging the object on
-// every run.
 func isExplicitNumeric(t typeParams) bool {
 	if t.Scale < 0 {
 		return true
@@ -123,6 +127,22 @@ func charsetClause(id int16) string {
 		return ""
 	}
 	return " CHARACTER SET " + name
+}
+
+// collationClause renders " COLLATE <name>" when a non-default collation is
+// active. Per Firebird 2.5's BNF grammar, COLLATE must be placed AFTER
+// DEFAULT, NOT NULL and CHECK clauses on column and domain definitions.
+func collationClause(charSetID, collationID int16, collationName string) string {
+	if collationName != "" {
+		return " COLLATE " + collationName
+	}
+	if collationID <= 0 {
+		return ""
+	}
+	if name, ok := fallbackCollations[[2]int16{charSetID, collationID}]; ok {
+		return " COLLATE " + name
+	}
+	return ""
 }
 
 func columnTypeParams(c *schema.Column) typeParams {
@@ -143,6 +163,13 @@ func parameterTypeParams(p *schema.Parameter) typeParams {
 	return typeParams{
 		FieldType: p.FieldType, SubType: p.SubType, Length: p.Length,
 		Precision: p.Precision, Scale: p.Scale, CharLength: p.CharLength, CharSetID: p.CharSetID,
+	}
+}
+
+func udfArgTypeParams(a *schema.UDFArgument) typeParams {
+	return typeParams{
+		FieldType: a.FieldType, SubType: a.SubType, Length: a.Length,
+		Precision: a.Precision, Scale: a.Scale, CharLength: a.CharLength, CharSetID: a.CharSetID,
 	}
 }
 

@@ -1,17 +1,10 @@
 package fbclient
 
-/*
-#include <ibase.h>
-#include <string.h>
-#include <stdlib.h>
-
-static ISC_STATUS godb_attach(ISC_STATUS *status, const char *dbname, isc_db_handle *db, short dpbLen, const char *dpb) {
-	return isc_attach_database(status, (short)strlen(dbname), dbname, db, dpbLen, dpb);
-}
-*/
-import "C"
-
 import (
+	"fmt"
+	"math"
+	"runtime"
+	"syscall"
 	"unsafe"
 )
 
@@ -24,55 +17,100 @@ const (
 )
 
 // Connection is a single attachment to a Firebird database.
+// On Windows (both 32-bit and 64-bit), FB_API_HANDLE is a 32-bit value.
 type Connection struct {
-	handle C.isc_db_handle
+	lib    *clientDLL
+	handle uint32
 }
 
-// Connect attaches to a Firebird database using the classic ISC API
-// (isc_attach_database). database is a Firebird connection string,
-// e.g. "C:/data/master.fdb" (local) or "localhost/3050:C:/data/master.fdb" (TCP).
+// Connect attaches to a Firebird database using the default fbclient.dll discovery.
 func Connect(database, user, password, charset, role string) (*Connection, error) {
-	cDatabase := C.CString(database)
-	defer C.free(unsafe.Pointer(cDatabase))
+	return ConnectWithLibrary("", database, user, password, charset, role)
+}
 
-	dpb := buildDPB(user, password, charset, role)
-	dpbPtr := (*C.char)(unsafe.Pointer(&dpb[0]))
-
-	var status isc_status_array
-	var conn Connection
-
-	C.godb_attach(&status[0], cDatabase, &conn.handle, C.short(len(dpb)), dpbPtr)
-	if err := status.toError(); err != nil {
+// ConnectWithLibrary attaches to a Firebird database using an optional explicit
+// path to fbclient.dll (when libraryPath is empty, standard locations are searched).
+func ConnectWithLibrary(libraryPath, database, user, password, charset, role string) (*Connection, error) {
+	if len(database) > math.MaxInt16 {
+		return nil, fmt.Errorf("fbclient: database path exceeds %d bytes", math.MaxInt16)
+	}
+	dpb, err := buildDPB(user, password, charset, role)
+	if err != nil {
 		return nil, err
 	}
-	return &conn, nil
+
+	lib, err := loadClientDLL(libraryPath)
+	if err != nil {
+		return nil, err
+	}
+
+	cDatabase := cString(database)
+	var status iscStatusArray
+	conn := &Connection{lib: lib}
+
+	_, _, _ = syscall.SyscallN(
+		lib.iscAttachDatabase.Addr(),
+		status.ptr(),
+		uintptr(uint16(len(database))),
+		uintptr(unsafe.Pointer(&cDatabase[0])),
+		uintptr(unsafe.Pointer(&conn.handle)),
+		uintptr(uint16(len(dpb))),
+		uintptr(unsafe.Pointer(&dpb[0])),
+	)
+	runtime.KeepAlive(cDatabase)
+	runtime.KeepAlive(dpb)
+	runtime.KeepAlive(&status)
+	runtime.KeepAlive(conn)
+
+	if err := status.toError(lib); err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
 // Close detaches from the database (isc_detach_database).
 func (c *Connection) Close() error {
-	var status isc_status_array
-	C.isc_detach_database(&status[0], &c.handle)
-	if err := status.toError(); err != nil {
-		return err
+	if c == nil || c.handle == 0 {
+		return nil
 	}
-	return nil
+	var status iscStatusArray
+	_, _, _ = syscall.SyscallN(
+		c.lib.iscDetachDatabase.Addr(),
+		status.ptr(),
+		uintptr(unsafe.Pointer(&c.handle)),
+	)
+	runtime.KeepAlive(&status)
+	runtime.KeepAlive(c)
+	return status.toError(c.lib)
 }
 
-func buildDPB(user, password, charset, role string) []byte {
+func buildDPB(user, password, charset, role string) ([]byte, error) {
 	buf := []byte{iscDPBVersion1}
-	buf = appendDPBItem(buf, iscDPBUserName, user)
-	buf = appendDPBItem(buf, iscDPBPassword, password)
+	var err error
+	if buf, err = appendDPBItem(buf, "user", iscDPBUserName, user); err != nil {
+		return nil, err
+	}
+	if buf, err = appendDPBItem(buf, "password", iscDPBPassword, password); err != nil {
+		return nil, err
+	}
 	if charset != "" {
-		buf = appendDPBItem(buf, iscDPBLCCtype, charset)
+		if buf, err = appendDPBItem(buf, "charset", iscDPBLCCtype, charset); err != nil {
+			return nil, err
+		}
 	}
 	if role != "" {
-		buf = appendDPBItem(buf, iscDPBSQLRoleName, role)
+		if buf, err = appendDPBItem(buf, "role", iscDPBSQLRoleName, role); err != nil {
+			return nil, err
+		}
 	}
-	return buf
+	return buf, nil
 }
 
-func appendDPBItem(buf []byte, tag byte, value string) []byte {
+func appendDPBItem(buf []byte, label string, tag byte, value string) ([]byte, error) {
+	if len(value) > math.MaxUint8 {
+		return nil, fmt.Errorf("fbclient: %s exceeds maximum DPB item length of 255 bytes", label)
+	}
 	buf = append(buf, tag, byte(len(value)))
 	buf = append(buf, value...)
-	return buf
+	return buf, nil
 }

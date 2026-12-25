@@ -3,11 +3,20 @@ package schema
 import "strings"
 
 const grantsQuery = `
-SELECT rdb$privilege, rdb$relation_name, rdb$user
-FROM rdb$user_privileges
-WHERE rdb$object_type IN (0, 1, 2, 5)
-  AND rdb$user IS NOT NULL
-ORDER BY rdb$relation_name, rdb$user, rdb$privilege
+SELECT p.RDB$PRIVILEGE,
+       p.RDB$RELATION_NAME,
+       p.RDB$USER,
+       p.RDB$OBJECT_TYPE,
+       p.RDB$USER_TYPE,
+       p.RDB$FIELD_NAME,
+       p.RDB$GRANT_OPTION
+FROM RDB$USER_PRIVILEGES p
+WHERE p.RDB$OBJECT_TYPE IN (0, 1, 5, 13)
+  AND p.RDB$USER IS NOT NULL
+  AND p.RDB$RELATION_NAME NOT STARTING WITH 'RDB$'
+  AND p.RDB$RELATION_NAME NOT STARTING WITH 'MON$'
+  AND NOT (p.RDB$USER = 'SYSDBA' AND COALESCE(p.RDB$GRANTOR, 'SYSDBA') = 'SYSDBA')
+ORDER BY p.RDB$RELATION_NAME, p.RDB$USER, p.RDB$PRIVILEGE, p.RDB$FIELD_NAME
 `
 
 func (s *session) readGrants(schema *Schema) error {
@@ -19,7 +28,8 @@ func (s *session) readGrants(schema *Schema) error {
 
 	for rows.Next() {
 		var rawPriv, objectName, userOrRole string
-		if err := rows.Scan(&rawPriv, &objectName, &userOrRole); err != nil {
+		var objType, userType, fieldName, grantOption any
+		if err := rows.Scan(&rawPriv, &objectName, &userOrRole, &objType, &userType, &fieldName, &grantOption); err != nil {
 			return err
 		}
 
@@ -28,12 +38,16 @@ func (s *session) readGrants(schema *Schema) error {
 			continue
 		}
 
-		key := priv + "|" + objectName + "|" + userOrRole
-		schema.Grants[key] = &Grant{
-			Privilege:  priv,
-			ObjectName: objectName,
-			UserOrRole: userOrRole,
+		g := &Grant{
+			Privilege:       priv,
+			ObjectName:      strings.TrimSpace(objectName),
+			ObjectType:      asInt16(objType),
+			UserOrRole:      strings.TrimSpace(userOrRole),
+			UserType:        asInt16(userType),
+			FieldName:       strings.TrimSpace(asString(fieldName)),
+			WithGrantOption: asBool(grantOption),
 		}
+		schema.Grants[g.Key()] = g
 	}
 	return rows.Err()
 }
@@ -52,7 +66,9 @@ func decodePrivilege(priv string) string {
 		return "EXECUTE"
 	case "R":
 		return "REFERENCES"
+	case "M":
+		return "MEMBER OF"
 	default:
-		return priv
+		return ""
 	}
 }

@@ -1,25 +1,38 @@
 package fbclient
 
-/*
-#include <ibase.h>
-#include <stdlib.h>
+import (
+	"fmt"
+	"math"
+	"runtime"
+	"syscall"
+	"unsafe"
+)
 
-static ISC_STATUS godb_execute_immediate(ISC_STATUS *status, isc_db_handle *db, isc_tr_handle *trans, unsigned short length, const char *sql) {
-	return isc_dsql_execute_immediate(status, db, trans, length, sql, 3, NULL);
-}
-*/
-import "C"
+const sqlDialect3 = 3
 
-import "unsafe"
-
-// ExecuteDDL runs a single DDL statement with no bound parameters
-// (isc_dsql_execute_immediate, SQL dialect 3). This is the only write path
-// used by the schema-sync tool: all generated DDL is fully inlined text.
+// ExecuteDDL runs a single DDL/DML statement with no bound parameters
+// (isc_dsql_execute_immediate, SQL dialect 3). Firebird 2.5's DSQL wire
+// protocol uses a 16-bit unsigned length field; statements exceeding 65535
+// bytes are rejected upfront rather than silently truncated via uint16 wrap.
 func (t *Tx) ExecuteDDL(sql string) error {
-	cSQL := C.CString(sql)
-	defer C.free(unsafe.Pointer(cSQL))
+	if len(sql) > math.MaxUint16 {
+		return fmt.Errorf("fbclient: SQL statement length (%d bytes) exceeds Firebird 2.5 DSQL 65535-byte limit", len(sql))
+	}
+	cSQL := cString(sql)
 
-	var status isc_status_array
-	C.godb_execute_immediate(&status[0], &t.conn.handle, &t.handle, C.ushort(len(sql)), cSQL)
-	return status.toError()
+	var status iscStatusArray
+	_, _, _ = syscall.SyscallN(
+		t.conn.lib.iscDSQLExecuteImmediate.Addr(),
+		status.ptr(),
+		uintptr(unsafe.Pointer(&t.conn.handle)),
+		uintptr(unsafe.Pointer(&t.handle)),
+		uintptr(uint16(len(sql))),
+		uintptr(unsafe.Pointer(&cSQL[0])),
+		sqlDialect3,
+		0,
+	)
+	runtime.KeepAlive(cSQL)
+	runtime.KeepAlive(&status)
+	runtime.KeepAlive(t)
+	return status.toError(t.conn.lib)
 }

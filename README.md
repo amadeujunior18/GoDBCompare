@@ -1,48 +1,109 @@
 # godbcompare
 
-Compara o schema de dois bancos Firebird 2.5 (**master** e **target**) e atualiza a estrutura do target para bater com a do master: tabelas, campos (incluindo a **ordem exata** das colunas), generators, índices, constraints (PK/UNIQUE/FOREIGN KEY/CHECK), triggers, stored procedures, domains e views.
+Biblioteca Go (**Pure Go no Windows**, sem necessidade de `CGO` ou compilador C/MinGW) para comparar e sincronizar a estrutura de metadados de dois bancos **Firebird 2.5** (**master** e **target**).
 
-**Nunca faz DROP.** Só adiciona e atualiza (`CREATE`, `ALTER TABLE ADD`, `CREATE OR ALTER` em triggers/procedures/views). Mudanças ambíguas ou arriscadas (ex: mudança de tipo de coluna que pode perder dado) são puladas e reportadas como aviso, nunca aplicadas às cegas.
+O entregável principal é o pacote [`pkg/godbcompare`](pkg/godbcompare), projetado para ser importado diretamente por aplicações/atualizadores; [`cmd/godbcompare`](cmd/godbcompare) é o CLI de referência que demonstra o consumo da biblioteca.
 
-## Pré-requisitos
+## Recursos Suportados
 
-- Go 1.24+ com cgo habilitado.
-- Firebird 2.5 Client SDK instalado (`ibase.h`, `fbclient.dll`/`fbclient_ms.lib`) — por padrão o build assume `C:\Program Files\Firebird\Firebird_2_5`.
-- Um compilador C compatível com MinGW/GNU `ld` (ex: LLVM-MinGW). O `.lib` que vem com o Firebird (`fbclient_ms.lib`) é formato MSVC e **não linka direto** com toolchains MinGW.
+- **Objetos globais**: `ROLE`s, `UDF`s (`DECLARE EXTERNAL FUNCTION`, incluindo `CSTRING` e `FREE_IT`), `DOMAIN`s, `GENERATOR`s e `EXCEPTION`s.
+- **Tabelas e Colunas**: criação de tabelas e colunas, alargamento seguro de tipos (incluindo `CHAR(n) -> VARCHAR(m)` com `m >= n`, `SMALLINT -> INTEGER -> BIGINT` e `NUMERIC <-> DECIMAL`), colunas `COMPUTED BY` (criação e alteração de expressão), `COLLATE`, `DEFAULT` (`RDB$DEFAULT_SOURCE`), descrições (`RDB$DESCRIPTION`), nulabilidade (`NOT NULL` com verificação prévia de valores `NULL` reais para nunca corromper backups `gbak`) e **ordem exata das colunas** (`RDB$FIELD_POSITION`).
+- **Índices e Constraints**: `INDEX` (simples, descendente, por expressão e recriação de não-únicos divergentes), `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY` (com regras `ON UPDATE`/`ON DELETE`) e `CHECK`.
+- **Objetos programáveis**: `PROCEDURE`s (com geração automática de *stubs* para resolver chamadas circulares e mudanças de assinatura), `VIEW`s (com reescrita qualificada de `SELECT *` e restauração fiel de `RDB$VIEW_SOURCE`) e `TRIGGER`s (simples, multi-evento `BEFORE/AFTER INSERT OR UPDATE OR DELETE` e triggers de banco `ON CONNECT`/`ON DISCONNECT`/`ON TRANSACTION`).
+- **Privilégios**: `GRANT` e `REVOKE` em tabelas, views, procedures e roles (incluindo permissões por coluna, `TO PROCEDURE`/`TRIGGER`/`VIEW` e `WITH GRANT OPTION`).
+- **Transações Seguras para Produção**: leituras de schema e contagens `COUNT(*)` usam transações **Read-Only MVCC** (`isc_tpb_read + isc_tpb_concurrency`) em lote (sem `N+1 queries`), nunca bloqueando terminais ERP ativos. Transações de DDL possuem `lock_timeout` configurável.
 
-### Gerando o import lib do fbclient para MinGW
+## Políticas de Remoção de Órfãos (`DropPolicy`)
 
-Já existe um `libfbclient.a` gerado em `internal/fbclient/lib/windows_amd64/`. Se precisar regenerar (outra máquina, outra versão da DLL):
+A biblioteca oferece três políticas explícitas em `CompareOptions.DropPolicy`:
 
-```
-gendef fbclient.dll
-x86_64-w64-mingw32-dlltool -d fbclient.def -l libfbclient.a -D fbclient.dll
-```
+| Política | Flag CLI (`-drop-policy`) | Comportamento |
+|---|---|---|
+| `DropPolicyMirrorMaster` *(padrão)* | `mirror` | Espelha o master integralmente, removendo objetos órfãos do target (incluindo tabelas órfãs mesmo que contenham linhas — sinalizado pela rede de segurança de `RowCountDrops`). |
+| `DropPolicyMirrorSafe` | `safe` | Remove objetos sem dados órfãos (views, triggers, procedures, índices, constraints, grants) e remove tabelas órfãs **apenas se estiverem vazias** (`IsEmpty`), emitindo `Warning` para tabelas com dados. |
+| `DropPolicyAdditiveOnly` | `additive` | Modo estritamente aditivo: nunca remove tabelas, procedures, triggers, views, índices ou grants órfãos. |
 
-Copie o `libfbclient.a` resultante para `internal/fbclient/lib/windows_amd64/`.
+## Pré-requisitos e Build
 
-## Build
+- **Go 1.24+** (`CGO_ENABLED=0` suportado nativamente no Windows).
+- Biblioteca cliente do Firebird 2.5 (`fbclient.dll`) disponível no `PATH`, em `C:\Program Files\Firebird\Firebird_2_5\bin\fbclient.dll` (descoberta automática), ou informada explicitamente via `ConnectOptions.ClientLibraryPath` / `-fbclient`.
 
-```
-set CGO_ENABLED=1
-set CC=<caminho para gcc.exe do seu toolchain MinGW>
+```powershell
+$env:CGO_ENABLED="0"
 go build -o build/godbcompare.exe ./cmd/godbcompare
 ```
 
-## Uso
+## Uso como Biblioteca Go
 
-```
-godbcompare -master="C:/dados/master.fdb" -target="C:/dados/target.fdb"
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+
+	"godbcompare/pkg/apply"
+	"godbcompare/pkg/godbcompare"
+)
+
+func main() {
+	ctx := context.Background()
+
+	master := godbcompare.ConnectOptions{
+		Database: "C:/Atualiza/DADOS.GDB",
+		User:     "SYSDBA",
+		Password: "masterkey",
+		Charset:  "WIN1252",
+	}
+	target := godbcompare.ConnectOptions{
+		Host:     "127.0.0.1",
+		Port:     3050,
+		Database: "C:/Dados/CLIENTE.GDB",
+		User:     "SYSDBA",
+		Password: "masterkey",
+		Charset:  "WIN1252",
+	}
+	opts := godbcompare.CompareOptions{
+		DropPolicy:         godbcompare.DropPolicyMirrorSafe,
+		LockTimeoutSeconds: 15,
+		OnProgress: func(ev apply.ProgressEvent) {
+			fmt.Printf("[%d/%d] %s %s (err=%v)\n", ev.Index, ev.Total, ev.Change.Kind, ev.Change.Name, ev.Err)
+		},
+	}
+
+	// 1. Apenas inspecionar plano e exportar script SQL compatível com isql:
+	plan, err := godbcompare.Compare(ctx, master, target, opts)
+	if err != nil {
+		panic(err)
+	}
+	sqlScript, _ := godbcompare.FormatSQL(plan)
+	fmt.Println(sqlScript)
+
+	// 2. Ou sincronizar diretamente o banco target:
+	result, err := godbcompare.Sync(ctx, master, target, opts)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(result.Summary())
+}
 ```
 
-Usuário e senha assumem o padrão Firebird (`SYSDBA`/`masterkey`) quando as flags não são informadas — só precisa passá-las se as credenciais forem outras:
+## Uso do CLI de Referência
 
-```
-godbcompare -master="C:/dados/master.fdb" -master-user=OUTRO -master-password=segredo ^
-            -target="C:/dados/target.fdb" -target-user=OUTRO -target-password=segredo
+```powershell
+# Pré-visualizar mudanças (dry-run) e exportar script SQL auditável:
+.\build\godbcompare.exe -master="C:/Atualiza/DADOS.GDB" `
+                        -target="C:/Dados/ALVO.GDB" `
+                        -drop-policy=safe `
+                        -output-sql="migracao.sql" `
+                        -dry-run
+
+# Aplicar sincronização:
+.\build\godbcompare.exe -master="C:/Atualiza/DADOS.GDB" `
+                        -target="C:/Dados/ALVO.GDB"
 ```
 
-Flags principais:
+### Flags do CLI
 
 | Flag | Descrição |
 |---|---|
@@ -50,43 +111,17 @@ Flags principais:
 | `-master-user`, `-target-user` | Usuário (padrão `SYSDBA`) |
 | `-master-password`, `-target-password` | Senha (padrão `masterkey`) |
 | `-master-role`, `-target-role` | SQL role (opcional) |
-| `-charset` | Charset de conexão assumido (padrão `WIN1252`) |
-| `-dry-run` | Só calcula e imprime o plano, não aplica nada no target |
-| `-skip-row-count-check` | Desliga a checagem de contagem de registros antes/depois (ver abaixo) |
-| `-log-level` | `debug`\|`info`\|`warn`\|`error` (padrão `info`) |
-| `-log-format` | `text`\|`json` |
+| `-charset` | Charset de conexão (padrão `WIN1252`) |
+| `-fbclient` | Caminho explícito opcional para `fbclient.dll` |
+| `-drop-policy` | `mirror` *(padrão)* \| `safe` \| `additive` |
+| `-output-sql` | Salva o plano como script `.sql` compatível com `isql.exe` (`SET TERM`) |
+| `-lock-timeout` | Timeout em segundos para locks de DDL no target (padrão `10`) |
+| `-dry-run` | Apenas calcula e exibe o plano sem alterar o banco target |
+| `-skip-row-count-check` | Desativa a conferência `SELECT COUNT(*)` antes/depois em todas as tabelas |
+| `-log-level`, `-log-format` | Nível (`debug`\|`info`\|`warn`\|`error`) e formato (`text`\|`json`) |
 
-Sempre rode com `-dry-run` primeiro para revisar o plano antes de aplicar de fato.
+## Limitações Estruturais do Motor Firebird 2.5
 
-### Checagem de contagem de registros (rede de segurança)
-
-Antes de aplicar qualquer mudança, o `Sync`/modo real do CLI conta quantas linhas cada tabela do **target** tem (`SELECT COUNT(*)`); depois de aplicar, conta de novo e compara. Se alguma tabela tiver menos linhas depois do que tinha antes, isso aparece destacado na saída (`*** DATA LOSS DETECTED ***`) e o processo termina com código de saída `1` — mesmo que nenhum statement tenha dado erro. Essa é uma checagem extra de confiança: a ferramenta já nunca faz `DROP`/`DELETE` por design, então esperar um resultado assim é o esperado, mas fica registrado e auditável.
-
-Isso custa um `COUNT(*)` (full scan) por tabela, duas vezes. Em bancos grandes, isso pode somar um tempo perceptível — use `-skip-row-count-check` (ou `CompareOptions.SkipRowCountCheck` na biblioteca) para desligar quando não precisar. Só se aplica ao modo real (`Sync`); `-dry-run` (`Compare`) nunca é afetado, já que nada é executado no target.
-
-## Como biblioteca Go
-
-```go
-import "godbcompare/pkg/godbcompare"
-
-plan, err := godbcompare.Compare(ctx, master, target, godbcompare.CompareOptions{})
-// ou, para aplicar direto:
-result, err := godbcompare.Sync(ctx, master, target, godbcompare.CompareOptions{})
-```
-
-## Limitações conhecidas
-
-- **Triggers multi-evento** (ex: `BEFORE INSERT OR UPDATE`) não são criados/atualizados automaticamente — o cabeçalho exato não é reconstruído a partir do `RDB$TRIGGER_TYPE` nesse caso (só o encoding de evento único, 1–6, é decodificado com segurança). Aparecem como aviso.
-- **Procedures com assinatura alterada** (parâmetros diferentes) não são atualizadas — só o corpo (`CREATE OR ALTER`) quando a assinatura é idêntica.
-- **NUMERIC vs DECIMAL**: o Firebird distingue os dois via `RDB$FIELD_SUB_TYPE` (1=NUMERIC, 2=DECIMAL) nas colunas numéricas com escala. O gerador de DDL sempre emite `NUMERIC(p,s)` ao criar algo novo.
-- **Coluna já existente com tipo diferente**: se a tabela do target **não tem nenhuma linha**, a ferramenta corrige o tipo automaticamente (`ALTER TABLE ... ALTER COLUMN ... TYPE ...`) em vez de só avisar — não há dado para perder. Duas exceções que continuam **sempre** como aviso, mesmo em tabela vazia:
-  - mudar de `NULL` para `NOT NULL` (Firebird 2.5 não tem DDL limpo pra isso, só chegou em versões mais novas);
-  - trocar entre categorias de tipo incompatíveis (ex: texto ↔ numérico) — o próprio Firebird recusa esse `ALTER COLUMN TYPE` independente de ter dado ou não.
-  Se a tabela já tem linhas, qualquer mudança que não seja um alargamento seguro continua só como aviso, nunca aplicada.
-- **Sem filtro por tipo de objeto** (`-only=tabelas,triggers,...`) nesta versão — sempre compara tudo.
-- **Generators**: só cria os que faltam no target; nunca ajusta o valor de um generator já existente (mesmo que o valor atual no master seja maior).
-- Charset da conexão assumido como `WIN1252` por padrão (ajustável via `-charset`); colunas com charset diferente do assumido podem não decodificar texto corretamente em casos raros de bases multi-charset.
-- **`DEFAULT` de coluna divergente** (mesmo tipo, valor padrão diferente) vira aviso — nunca é aplicado automaticamente (não há `ALTER COLUMN SET DEFAULT` limpo pré-Firebird-3 sem mexer direto em tabela de sistema, o que este projeto evita).
-- **Views**: como não guardam dado, são recriadas via `DROP VIEW` + `CREATE VIEW` (não `CREATE OR ALTER`) sempre que já existem no target. Quando o corpo é um `SELECT * FROM tabela` simples, a lista de colunas explícita da view é usada no lugar do `*` — isso evita o erro "number of columns does not match select list" que acontece quando a tabela ganhou uma coluna depois que a view foi criada originalmente (isso pode acontecer até recriando a view num clone do próprio master, já que o Firebird resolve `*` na hora da criação, não guarda quais colunas ele pegou originalmente).
-- **Trigger de banco (database-level)**, sem tabela associada (`RDB$RELATION_NAME` nulo) — fora de escopo, nunca lido nem sincronizado.
-- **Ordem das colunas (`RDB$FIELD_POSITION`)**: sincronizada para bater exatamente com a ordem do master — importante porque SQL legado que não nomeia colunas (`INSERT ... VALUES (...)`, `SELECT *` posicional) depende disso. Como o Firebird não tem DDL para reordenar uma coluna existente, isso é feito via `UPDATE RDB$RELATION_FIELDS SET RDB$FIELD_POSITION=...` direto na tabela de sistema (só reordena, nunca mexe em dado). Colunas que só existem no target (legado, nunca removidas) ficam depois de todas as colunas do master, mantendo a ordem relativa entre si.
+- **Aumento apenas de escala decimal** (ex: `NUMERIC(15,3) -> NUMERIC(15,5)`): o próprio motor Firebird 2.5 rejeita `ALTER COLUMN TYPE` quando a nova escala excede a atual (`"New scale specified for column must be at most ..."`), exigindo migração manual de dados via coluna auxiliar. Essas colunas permanecem sinalizadas com segurança em `Warnings`.
+- **Conversão entre categorias incompatíveis** (ex: `VARCHAR -> INTEGER` ou `DECIMAL -> FLOAT`): rejeitada pelo `ALTER COLUMN TYPE` ou bloqueada por risco de truncamento/perda de precisão, reportada em `Warnings`.
+- **Generators existentes**: apenas generators ausentes são criados; o valor atual (`GEN_ID`) de generators já existentes no target nunca é sobrescrito.

@@ -8,16 +8,7 @@ import (
 )
 
 func emptySchema() *schema.Schema {
-	return &schema.Schema{
-		Tables:      map[string]*schema.Table{},
-		Domains:     map[string]*schema.Domain{},
-		Generators:  map[string]*schema.Generator{},
-		Indexes:     map[string]*schema.Index{},
-		Constraints: map[string]*schema.Constraint{},
-		Triggers:    map[string]*schema.Trigger{},
-		Procedures:  map[string]*schema.Procedure{},
-		Views:       map[string]*schema.View{},
-	}
+	return schema.NewSchema()
 }
 
 func findChange(p *diff.Plan, kind diff.ChangeKind, name string) (diff.Change, bool) {
@@ -248,7 +239,7 @@ func TestDiffCrossCategoryColumnChangeStaysWarningEvenWhenTargetTableIsEmpty(t *
 	}
 }
 
-func TestDiffNullToNotNullNeverAppliedEvenWhenTargetTableIsEmpty(t *testing.T) {
+func TestDiffNullToNotNullEmitsNullFlagSetWithoutSpuriousWarning(t *testing.T) {
 	master := emptySchema()
 	master.Tables["CUSTOMERS"] = &schema.Table{
 		Name: "CUSTOMERS",
@@ -270,10 +261,13 @@ func TestDiffNullToNotNullNeverAppliedEvenWhenTargetTableIsEmpty(t *testing.T) {
 	p := diff.Diff(master, target)
 
 	if _, ok := findChange(p, diff.KindColumnAlter, "NAME"); ok {
-		t.Fatalf("did not expect a NULL -> NOT NULL flip to be applied automatically, even on an empty table, got: %+v", p.Changes)
+		t.Fatalf("did not expect KindColumnAlter for a nullability-only change, got: %+v", p.Changes)
 	}
-	if len(p.Warnings) != 1 {
-		t.Fatalf("expected exactly 1 warning, got: %+v", p.Warnings)
+	if _, ok := findChange(p, diff.KindColumnNullFlagSet, "NAME"); !ok {
+		t.Fatalf("expected KindColumnNullFlagSet for NULL -> NOT NULL, got: %+v", p.Changes)
+	}
+	if len(p.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings when setting NOT NULL cleanly, got: %+v", p.Warnings)
 	}
 }
 

@@ -1,6 +1,10 @@
 package schema
 
-import "fmt"
+const allIndexSegmentsQuery = `
+SELECT s.RDB$INDEX_NAME, s.RDB$FIELD_NAME
+FROM RDB$INDEX_SEGMENTS s
+ORDER BY s.RDB$INDEX_NAME, s.RDB$FIELD_POSITION
+`
 
 const indexesQuery = `
 SELECT i.RDB$INDEX_NAME, i.RDB$RELATION_NAME, i.RDB$UNIQUE_FLAG, i.RDB$INDEX_TYPE, i.RDB$EXPRESSION_SOURCE
@@ -12,38 +16,38 @@ WHERE (i.RDB$SYSTEM_FLAG = 0 OR i.RDB$SYSTEM_FLAG IS NULL)
 ORDER BY i.RDB$RELATION_NAME, i.RDB$INDEX_NAME
 `
 
-const indexSegmentsQueryTemplate = `
-SELECT s.RDB$FIELD_NAME
-FROM RDB$INDEX_SEGMENTS s
-WHERE s.RDB$INDEX_NAME = %s
-ORDER BY s.RDB$FIELD_POSITION
-`
-
-// readIndexSegments returns the ordered column list for any index (plain or
-// constraint-backing) — shared by indexes.go and constraints.go.
-func (s *session) readIndexSegments(indexName string) ([]string, error) {
-	if indexName == "" {
-		return nil, nil
+// readIndexesAndConstraints loads all index segments once and shares them
+// between readIndexes and readConstraints, eliminating hundreds of N+1 queries.
+func (s *session) readIndexesAndConstraints(schema *Schema) error {
+	segments, err := s.readAllIndexSegments()
+	if err != nil {
+		return err
 	}
-	query := fmt.Sprintf(indexSegmentsQueryTemplate, sqlLiteral(indexName))
-	rows, err := s.tx.Query(query)
+	if err := s.readIndexes(schema, segments); err != nil {
+		return err
+	}
+	return s.readConstraints(schema, segments)
+}
+
+func (s *session) readAllIndexSegments() (map[string][]string, error) {
+	rows, err := s.tx.Query(allIndexSegmentsQuery)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var cols []string
+	segments := map[string][]string{}
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var indexName, fieldName string
+		if err := rows.Scan(&indexName, &fieldName); err != nil {
 			return nil, err
 		}
-		cols = append(cols, name)
+		segments[indexName] = append(segments[indexName], fieldName)
 	}
-	return cols, rows.Err()
+	return segments, rows.Err()
 }
 
-func (s *session) readIndexes(schema *Schema) error {
+func (s *session) readIndexes(schema *Schema, segments map[string][]string) error {
 	rows, err := s.tx.Query(indexesQuery)
 	if err != nil {
 		return err
@@ -71,10 +75,6 @@ func (s *session) readIndexes(schema *Schema) error {
 	}
 
 	for _, r := range items {
-		cols, err := s.readIndexSegments(r.name)
-		if err != nil {
-			return err
-		}
 		expr, err := s.queryBlob(asBlobID(r.expressionBlob))
 		if err != nil {
 			return err
@@ -85,7 +85,7 @@ func (s *session) readIndexes(schema *Schema) error {
 			TableName:  r.tableName,
 			Unique:     asBool(r.unique),
 			Descending: asInt16(r.indexType) == 1,
-			Columns:    cols,
+			Columns:    segments[r.name],
 			Expression: expr,
 		}
 	}

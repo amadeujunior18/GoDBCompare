@@ -1,91 +1,98 @@
 package schema
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
 	"godbcompare/internal/fbclient"
 )
 
-// session bundles the connection + transaction used while reading a schema,
-// since blob reads (internal/fbclient.Connection.OpenBlobText) need both.
-type session struct {
-	conn *fbclient.Connection
-	tx   *fbclient.Tx
+// ReadOptions customizes how ReadWithContext inspects a database.
+type ReadOptions struct {
+	// IncludeRowMetadata enables per-table "SELECT 1 FROM t ROWS 1" checks
+	// to populate Table.IsEmpty. Needed only on target databases (master's
+	// emptiness is never consulted by pkg/diff).
+	IncludeRowMetadata bool
 }
 
-// Read builds a full Schema by querying RDB$* system tables over a single
-// read transaction.
+// session bundles the connection, read-only transaction and cancellation
+// context used while reading a schema.
+type session struct {
+	ctx  context.Context
+	conn *fbclient.Connection
+	tx   *fbclient.Tx
+	opts ReadOptions
+}
+
+func (s *session) checkCtx() error {
+	if s.ctx == nil {
+		return nil
+	}
+	return s.ctx.Err()
+}
+
+// Read builds a full Schema (including Table.IsEmpty) over a single read-only
+// MVCC snapshot transaction.
 func Read(conn *fbclient.Connection) (*Schema, error) {
-	tx, err := conn.Begin()
+	return ReadWithContext(context.Background(), conn, ReadOptions{IncludeRowMetadata: true})
+}
+
+// ReadWithContext builds a Schema honoring ctx cancellation and ReadOptions.
+func ReadWithContext(ctx context.Context, conn *fbclient.Connection, opts ReadOptions) (*Schema, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	tx, err := conn.BeginRead()
 	if err != nil {
 		return nil, fmt.Errorf("schema: begin read transaction: %w", err)
 	}
 
-	s := &session{conn: conn, tx: tx}
-	result := &Schema{
-		Tables:      map[string]*Table{},
-		Domains:     map[string]*Domain{},
-		Generators:  map[string]*Generator{},
-		Indexes:     map[string]*Index{},
-		Constraints: map[string]*Constraint{},
-		Triggers:    map[string]*Trigger{},
-		Procedures:  map[string]*Procedure{},
-		Views:       map[string]*View{},
-		Grants:      map[string]*Grant{},
+	s := &session{ctx: ctx, conn: conn, tx: tx, opts: opts}
+	result := NewSchema()
+
+	steps := []struct {
+		label string
+		fn    func(*Schema) error
+	}{
+		{"tables", s.readTables},
+		{"columns", s.readAllColumns},
+		{"domains", s.readDomains},
+		{"generators", s.readGenerators},
+		{"indexes and constraints", s.readIndexesAndConstraints},
+		{"triggers", s.readTriggers},
+		{"procedures", s.readProcedures},
+		{"views", s.readViews},
+		{"udfs", s.readUDFs},
+		{"exceptions", s.readExceptions},
+		{"roles", s.readRoles},
+		{"grants", s.readGrants},
 	}
 
-	if err := s.readTables(result); err != nil {
-		_ = tx.Rollback()
-		return nil, fmt.Errorf("schema: read tables: %w", err)
-	}
-	if err := s.readDomains(result); err != nil {
-		_ = tx.Rollback()
-		return nil, fmt.Errorf("schema: read domains: %w", err)
-	}
-	if err := s.readGenerators(result); err != nil {
-		_ = tx.Rollback()
-		return nil, fmt.Errorf("schema: read generators: %w", err)
-	}
-	if err := s.readIndexes(result); err != nil {
-		_ = tx.Rollback()
-		return nil, fmt.Errorf("schema: read indexes: %w", err)
-	}
-	if err := s.readConstraints(result); err != nil {
-		_ = tx.Rollback()
-		return nil, fmt.Errorf("schema: read constraints: %w", err)
-	}
-	if err := s.readTriggers(result); err != nil {
-		_ = tx.Rollback()
-		return nil, fmt.Errorf("schema: read triggers: %w", err)
-	}
-	if err := s.readProcedures(result); err != nil {
-		_ = tx.Rollback()
-		return nil, fmt.Errorf("schema: read procedures: %w", err)
-	}
-	if err := s.readViews(result); err != nil {
-		_ = tx.Rollback()
-		return nil, fmt.Errorf("schema: read views: %w", err)
-	}
-	if err := s.readGrants(result); err != nil {
-		_ = tx.Rollback()
-		return nil, fmt.Errorf("schema: read grants: %w", err)
+	for _, step := range steps {
+		if err := s.checkCtx(); err != nil {
+			_ = tx.Rollback()
+			return nil, err
+		}
+		if err := step.fn(result); err != nil {
+			_ = tx.Rollback()
+			return nil, fmt.Errorf("schema: read %s: %w", step.label, err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
+		_ = tx.Rollback()
 		return nil, fmt.Errorf("schema: commit read transaction: %w", err)
 	}
 	return result, nil
 }
 
-// queryBlob fetches the text content of a blob column, returning "" for a
-// null/zero blob id (no allocated blob). The result is trimmed of leading/
-// trailing whitespace: source blobs (trigger/procedure/view/default/check)
-// only ever gain incidental surrounding whitespace from how the original
-// DDL happened to be formatted, and pkg/ddl re-synthesizes its own
-// consistent header/spacing around them — comparing untrimmed text would
-// make a freshly-applied change look different from master forever
-// (breaking idempotency) purely over incidental whitespace.
+// queryBlob fetches and trims the text content of a blob column, returning ""
+// for a null/zero blob id (no allocated blob).
 func (s *session) queryBlob(id fbclient.BlobID) (string, error) {
 	if id == (fbclient.BlobID{}) {
 		return "", nil
@@ -97,10 +104,6 @@ func (s *session) queryBlob(id fbclient.BlobID) (string, error) {
 	return strings.TrimSpace(text), nil
 }
 
-// sqlLiteral escapes a trusted identifier (read back from the database's own
-// system tables, never end-user input) for inlining into a query as a string
-// literal. There is no bound-parameter path in internal/fbclient by design
-// (see plan doc) — this is the documented, deliberately narrow alternative.
 func sqlLiteral(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }

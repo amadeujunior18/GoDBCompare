@@ -1,7 +1,5 @@
 package schema
 
-import "fmt"
-
 const proceduresQuery = `
 SELECT p.RDB$PROCEDURE_NAME, p.RDB$PROCEDURE_SOURCE
 FROM RDB$PROCEDURES p
@@ -9,14 +7,23 @@ WHERE (p.RDB$SYSTEM_FLAG = 0 OR p.RDB$SYSTEM_FLAG IS NULL)
 ORDER BY p.RDB$PROCEDURE_NAME
 `
 
-const procedureParamsQueryTemplate = `
-SELECT pp.RDB$PARAMETER_NAME, pp.RDB$PARAMETER_TYPE, pp.RDB$PARAMETER_NUMBER,
-       f.RDB$FIELD_TYPE, f.RDB$FIELD_SUB_TYPE, f.RDB$FIELD_LENGTH,
-       f.RDB$FIELD_PRECISION, f.RDB$FIELD_SCALE, f.RDB$CHARACTER_LENGTH, f.RDB$CHARACTER_SET_ID
+const allProcedureParamsQuery = `
+SELECT pp.RDB$PROCEDURE_NAME,
+       pp.RDB$PARAMETER_NAME,
+       pp.RDB$PARAMETER_TYPE,
+       pp.RDB$PARAMETER_NUMBER,
+       f.RDB$FIELD_TYPE,
+       f.RDB$FIELD_SUB_TYPE,
+       f.RDB$FIELD_LENGTH,
+       f.RDB$FIELD_PRECISION,
+       f.RDB$FIELD_SCALE,
+       f.RDB$CHARACTER_LENGTH,
+       f.RDB$CHARACTER_SET_ID
 FROM RDB$PROCEDURE_PARAMETERS pp
+JOIN RDB$PROCEDURES p ON p.RDB$PROCEDURE_NAME = pp.RDB$PROCEDURE_NAME
 JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME = pp.RDB$FIELD_SOURCE
-WHERE pp.RDB$PROCEDURE_NAME = %s
-ORDER BY pp.RDB$PARAMETER_TYPE, pp.RDB$PARAMETER_NUMBER
+WHERE (p.RDB$SYSTEM_FLAG = 0 OR p.RDB$SYSTEM_FLAG IS NULL)
+ORDER BY pp.RDB$PROCEDURE_NAME, pp.RDB$PARAMETER_TYPE, pp.RDB$PARAMETER_NUMBER
 `
 
 func (s *session) readProcedures(schema *Schema) error {
@@ -44,19 +51,19 @@ func (s *session) readProcedures(schema *Schema) error {
 		return err
 	}
 
+	paramsByProc, err := s.readAllProcedureParams()
+	if err != nil {
+		return err
+	}
+
 	for _, r := range items {
 		source, err := s.queryBlob(asBlobID(r.sourceBlob))
 		if err != nil {
 			return err
 		}
 
-		params, err := s.readProcedureParams(r.name)
-		if err != nil {
-			return err
-		}
-
 		proc := &Procedure{Name: r.name, Source: source}
-		for _, p := range params {
+		for _, p := range paramsByProc[r.name] {
 			if p.isInput {
 				proc.InputParams = append(proc.InputParams, p.Parameter)
 			} else {
@@ -73,36 +80,37 @@ type paramRow struct {
 	isInput bool
 }
 
-func (s *session) readProcedureParams(procName string) ([]paramRow, error) {
-	query := fmt.Sprintf(procedureParamsQueryTemplate, sqlLiteral(procName))
-	rows, err := s.tx.Query(query)
+func (s *session) readAllProcedureParams() (map[string][]paramRow, error) {
+	rows, err := s.tx.Query(allProcedureParamsQuery)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var params []paramRow
+	out := map[string][]paramRow{}
 	for rows.Next() {
-		var name string
+		var procName, name string
 		var paramType, number, fieldType, subType, length, precision, scale, charLength, charSetID any
-		if err := rows.Scan(&name, &paramType, &number, &fieldType, &subType, &length,
+		if err := rows.Scan(&procName, &name, &paramType, &number, &fieldType, &subType, &length,
 			&precision, &scale, &charLength, &charSetID); err != nil {
 			return nil, err
 		}
-		params = append(params, paramRow{
+		ft := asInt16(fieldType)
+		sc := asInt16(scale)
+		out[procName] = append(out[procName], paramRow{
 			Parameter: Parameter{
 				Name:       name,
 				Position:   asInt16(number),
-				FieldType:  asInt16(fieldType),
-				SubType:    normalizeExactNumericSubType(asInt16(fieldType), asInt16(subType), asInt16(scale)),
+				FieldType:  ft,
+				SubType:    normalizeExactNumericSubType(ft, asInt16(subType), sc),
 				Length:     asInt16(length),
 				Precision:  asInt16(precision),
-				Scale:      asInt16(scale),
+				Scale:      sc,
 				CharLength: asInt16(charLength),
 				CharSetID:  asInt16(charSetID),
 			},
 			isInput: asInt16(paramType) == 0,
 		})
 	}
-	return params, rows.Err()
+	return out, rows.Err()
 }

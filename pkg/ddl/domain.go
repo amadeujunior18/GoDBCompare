@@ -6,9 +6,8 @@ import (
 	"godbcompare/pkg/schema"
 )
 
-// domainDDL renders CREATE DOMAIN. DefaultSource and ValidationSource are
-// stored by Firebird already including their keywords ("DEFAULT ...",
-// "CHECK (...)"), so they're appended verbatim.
+// domainDDL renders CREATE DOMAIN. Per Firebird 2.5's grammar, the clause
+// order is: AS <datatype> [DEFAULT ...] [NOT NULL] [CHECK (...)] [COLLATE ...].
 func domainDDL(d *schema.Domain) string {
 	var b strings.Builder
 	b.WriteString("CREATE DOMAIN " + quoteIdent(d.Name) + " AS " + renderType(domainTypeParams(d)))
@@ -21,6 +20,7 @@ func domainDDL(d *schema.Domain) string {
 	if d.ValidationSource != "" {
 		b.WriteString(" " + d.ValidationSource)
 	}
+	b.WriteString(collationClause(d.CharSetID, d.CollationID, d.CollationName))
 	b.WriteString(";")
 	return b.String()
 }

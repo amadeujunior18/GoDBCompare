@@ -1,49 +1,65 @@
 package fbclient
 
-/*
-#include <ibase.h>
-#include <string.h>
-
-// godb_status_message drains a chained ISC_STATUS vector via fb_interpret
-// entirely on the C side, since fb_interpret's pointer-to-pointer advance
-// pattern cannot safely round-trip through a Go-held pointer variable.
-static void godb_status_message(const ISC_STATUS *status, char *outbuf, int outbuflen) {
-	const ISC_STATUS *vector = status;
-	char buf[512];
-	outbuf[0] = 0;
-	int first = 1;
-	while (fb_interpret(buf, sizeof(buf), &vector)) {
-		if (!first) {
-			strncat(outbuf, ": ", outbuflen - strlen(outbuf) - 1);
-		}
-		strncat(outbuf, buf, outbuflen - strlen(outbuf) - 1);
-		first = 0;
-	}
-}
-*/
-import "C"
-
 import (
+	"bytes"
+	"runtime"
 	"strings"
+	"syscall"
+	"unsafe"
 )
 
-// isc_status_array is a fixed-size ISC_STATUS vector as used by every ISC API call.
-type isc_status_array [20]C.ISC_STATUS
+// iscStatusArray is a fixed-size 20-element ISC_STATUS vector (intptr_t[20]).
+type iscStatusArray [20]uintptr
 
-func (s *isc_status_array) isError() bool {
+func (s *iscStatusArray) ptr() uintptr {
+	return uintptr(unsafe.Pointer(&s[0]))
+}
+
+func (s *iscStatusArray) isError() bool {
 	return s[0] == 1 && s[1] != 0
 }
 
+type interpretState struct {
+	status iscStatusArray
+	cursor *uintptr
+	buf    [512]byte
+}
+
 // toError decodes an ISC_STATUS vector into a Go error using fb_interpret,
-// which can encode multiple chained messages that must be drained in a loop.
-func (s *isc_status_array) toError() error {
+// draining all chained status messages.
+func (s *iscStatusArray) toError(lib *clientDLL) error {
 	if !s.isError() {
 		return nil
 	}
 
-	var buf [2048]C.char
-	C.godb_status_message(&s[0], &buf[0], C.int(len(buf)))
-	message := strings.TrimSpace(C.GoString(&buf[0]))
+	state := &interpretState{status: *s}
+	state.cursor = &state.status[0]
+
+	var parts []string
+	for i := 0; i < 32; i++ {
+		ret, _, _ := syscall.SyscallN(
+			lib.fbInterpret.Addr(),
+			uintptr(unsafe.Pointer(&state.buf[0])),
+			uintptr(len(state.buf)),
+			uintptr(unsafe.Pointer(&state.cursor)),
+		)
+		if int32(ret) == 0 {
+			break
+		}
+		n := bytes.IndexByte(state.buf[:], 0)
+		if n < 0 {
+			n = int(ret)
+			if n > len(state.buf) {
+				n = len(state.buf)
+			}
+		}
+		if part := strings.TrimSpace(string(state.buf[:n])); part != "" {
+			parts = append(parts, part)
+		}
+	}
+	runtime.KeepAlive(state)
+
+	message := strings.Join(parts, ": ")
 	if message == "" {
 		return &FirebirdError{Message: "unknown firebird error"}
 	}

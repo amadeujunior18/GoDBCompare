@@ -1,54 +1,54 @@
 package schema
 
-import "fmt"
-
-const constraintsQuery = `
-SELECT rc.RDB$CONSTRAINT_NAME, rc.RDB$CONSTRAINT_TYPE, rc.RDB$RELATION_NAME, rc.RDB$INDEX_NAME
+const constraintsBatchQuery = `
+SELECT rc.RDB$CONSTRAINT_NAME,
+       rc.RDB$CONSTRAINT_TYPE,
+       rc.RDB$RELATION_NAME,
+       rc.RDB$INDEX_NAME,
+       rf.RDB$UPDATE_RULE,
+       rf.RDB$DELETE_RULE,
+       uq.RDB$RELATION_NAME,
+       uq.RDB$INDEX_NAME
 FROM RDB$RELATION_CONSTRAINTS rc
+LEFT JOIN RDB$REF_CONSTRAINTS rf ON rf.RDB$CONSTRAINT_NAME = rc.RDB$CONSTRAINT_NAME
+LEFT JOIN RDB$RELATION_CONSTRAINTS uq ON uq.RDB$CONSTRAINT_NAME = rf.RDB$CONST_NAME_UQ
 WHERE rc.RDB$CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY', 'CHECK')
 ORDER BY rc.RDB$RELATION_NAME, rc.RDB$CONSTRAINT_NAME
 `
 
-const refConstraintQueryTemplate = `
-SELECT rf.RDB$CONST_NAME_UQ, rf.RDB$UPDATE_RULE, rf.RDB$DELETE_RULE
-FROM RDB$REF_CONSTRAINTS rf
-WHERE rf.RDB$CONSTRAINT_NAME = %s
-`
-
-const constraintTableAndIndexQueryTemplate = `
-SELECT rc.RDB$RELATION_NAME, rc.RDB$INDEX_NAME
-FROM RDB$RELATION_CONSTRAINTS rc
-WHERE rc.RDB$CONSTRAINT_NAME = %s
-`
-
-const checkTriggerNameQueryTemplate = `
-SELECT cc.RDB$TRIGGER_NAME
+const checkSourcesBatchQuery = `
+SELECT cc.RDB$CONSTRAINT_NAME, t.RDB$TRIGGER_SOURCE
 FROM RDB$CHECK_CONSTRAINTS cc
-WHERE cc.RDB$CONSTRAINT_NAME = %s
+JOIN RDB$RELATION_CONSTRAINTS rc ON rc.RDB$CONSTRAINT_NAME = cc.RDB$CONSTRAINT_NAME
+JOIN RDB$TRIGGERS t ON t.RDB$TRIGGER_NAME = cc.RDB$TRIGGER_NAME
+WHERE rc.RDB$CONSTRAINT_TYPE = 'CHECK'
+ORDER BY cc.RDB$CONSTRAINT_NAME, cc.RDB$TRIGGER_NAME
 `
 
-const triggerSourceByNameQueryTemplate = `
-SELECT t.RDB$TRIGGER_SOURCE
-FROM RDB$TRIGGERS t
-WHERE t.RDB$TRIGGER_NAME = %s
-`
-
-func (s *session) readConstraints(schema *Schema) error {
-	rows, err := s.tx.Query(constraintsQuery)
+func (s *session) readConstraints(schema *Schema, segments map[string][]string) error {
+	rows, err := s.tx.Query(constraintsBatchQuery)
 	if err != nil {
 		return err
 	}
 
 	type rawConstraint struct {
-		name, ctype, tableName string
-		indexName              any
+		name, ctype, tableName               string
+		indexName, updateRule, deleteRule    any
+		refTable, refIndex                   any
 	}
 	var items []rawConstraint
+	hasCheck := false
 	for rows.Next() {
 		var r rawConstraint
-		if err := rows.Scan(&r.name, &r.ctype, &r.tableName, &r.indexName); err != nil {
+		if err := rows.Scan(
+			&r.name, &r.ctype, &r.tableName, &r.indexName,
+			&r.updateRule, &r.deleteRule, &r.refTable, &r.refIndex,
+		); err != nil {
 			rows.Close()
 			return err
+		}
+		if r.ctype == "CHECK" {
+			hasCheck = true
 		}
 		items = append(items, r)
 	}
@@ -58,134 +58,70 @@ func (s *session) readConstraints(schema *Schema) error {
 		return err
 	}
 
+	var checkSources map[string]string
+	if hasCheck {
+		checkSources, err = s.readAllCheckSources()
+		if err != nil {
+			return err
+		}
+	}
+
 	for _, r := range items {
 		c := &Constraint{Name: r.name, TableName: r.tableName, Type: r.ctype}
-
 		switch r.ctype {
 		case "PRIMARY KEY", "UNIQUE":
-			cols, err := s.readIndexSegments(asString(r.indexName))
-			if err != nil {
-				return err
-			}
-			c.Columns = cols
-
+			c.Columns = segments[asString(r.indexName)]
 		case "FOREIGN KEY":
-			cols, err := s.readIndexSegments(asString(r.indexName))
-			if err != nil {
-				return err
-			}
-			c.Columns = cols
-
-			refConstName, updateRule, deleteRule, err := s.readRefConstraint(r.name)
-			if err != nil {
-				return err
-			}
-			c.UpdateRule = updateRule
-			c.DeleteRule = deleteRule
-
-			refTable, refIndex, err := s.readConstraintTableAndIndex(refConstName)
-			if err != nil {
-				return err
-			}
-			c.RefTableName = refTable
-			refCols, err := s.readIndexSegments(refIndex)
-			if err != nil {
-				return err
-			}
-			c.RefColumns = refCols
-
+			c.Columns = segments[asString(r.indexName)]
+			c.UpdateRule = asString(r.updateRule)
+			c.DeleteRule = asString(r.deleteRule)
+			c.RefTableName = asString(r.refTable)
+			c.RefColumns = segments[asString(r.refIndex)]
 		case "CHECK":
-			triggerName, err := s.readCheckTriggerName(r.name)
-			if err != nil {
-				return err
-			}
-			if triggerName != "" {
-				source, err := s.readTriggerSourceByName(triggerName)
-				if err != nil {
-					return err
-				}
-				c.CheckSource = source
-			}
+			c.CheckSource = checkSources[r.name]
 		}
-
 		schema.Constraints[r.name] = c
 	}
 	return nil
 }
 
-func (s *session) readRefConstraint(constraintName string) (refConstName, updateRule, deleteRule string, err error) {
-	query := fmt.Sprintf(refConstraintQueryTemplate, sqlLiteral(constraintName))
-	rows, err := s.tx.Query(query)
+func (s *session) readAllCheckSources() (map[string]string, error) {
+	rows, err := s.tx.Query(checkSourcesBatchQuery)
 	if err != nil {
-		return "", "", "", err
+		return nil, err
 	}
-	defer rows.Close()
 
-	if rows.Next() {
-		if err := rows.Scan(&refConstName, &updateRule, &deleteRule); err != nil {
-			return "", "", "", err
+	type rawCheck struct {
+		name       string
+		sourceBlob any
+	}
+	var items []rawCheck
+	for rows.Next() {
+		var r rawCheck
+		if err := rows.Scan(&r.name, &r.sourceBlob); err != nil {
+			rows.Close()
+			return nil, err
 		}
+		items = append(items, r)
 	}
-	return refConstName, updateRule, deleteRule, rows.Err()
-}
-
-func (s *session) readConstraintTableAndIndex(constraintName string) (tableName, indexName string, err error) {
-	if constraintName == "" {
-		return "", "", nil
-	}
-	query := fmt.Sprintf(constraintTableAndIndexQueryTemplate, sqlLiteral(constraintName))
-	rows, err := s.tx.Query(query)
+	err = rows.Err()
+	rows.Close()
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-	defer rows.Close()
 
-	if rows.Next() {
-		var idx any
-		if err := rows.Scan(&tableName, &idx); err != nil {
-			return "", "", err
+	out := map[string]string{}
+	for _, r := range items {
+		if _, exists := out[r.name]; exists {
+			continue
 		}
-		indexName = asString(idx)
-	}
-	return tableName, indexName, rows.Err()
-}
-
-func (s *session) readCheckTriggerName(constraintName string) (string, error) {
-	query := fmt.Sprintf(checkTriggerNameQueryTemplate, sqlLiteral(constraintName))
-	rows, err := s.tx.Query(query)
-	if err != nil {
-		return "", err
-	}
-	defer rows.Close()
-
-	var name string
-	if rows.Next() {
-		if err := rows.Scan(&name); err != nil {
-			return "", err
-		}
-	}
-	return name, rows.Err()
-}
-
-func (s *session) readTriggerSourceByName(triggerName string) (string, error) {
-	query := fmt.Sprintf(triggerSourceByNameQueryTemplate, sqlLiteral(triggerName))
-	rows, err := s.tx.Query(query)
-	if err != nil {
-		return "", err
-	}
-	defer rows.Close()
-
-	var source string
-	if rows.Next() {
-		var blob any
-		if err := rows.Scan(&blob); err != nil {
-			return "", err
-		}
-		text, err := s.queryBlob(asBlobID(blob))
+		text, err := s.queryBlob(asBlobID(r.sourceBlob))
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		source = text
+		if text != "" {
+			out[r.name] = text
+		}
 	}
-	return source, rows.Err()
+	return out, nil
 }

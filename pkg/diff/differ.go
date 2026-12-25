@@ -7,40 +7,50 @@ import (
 	"godbcompare/pkg/schema"
 )
 
-// Diff compares master against target and returns the additive Plan.
-// Changes are appended in dependency order: domains, generators, new
-// tables, new/altered columns, indexes, PK/UNIQUE constraints, FK
-// constraints, CHECK constraints, procedures, views, triggers — this is
-// also the order pkg/apply executes them in.
-//
-// Procedures come before views and triggers (not last, as originally
-// planned): confirmed running this tool against real production databases
-// that triggers routinely call helper procedures (e.g. a BEFORE INSERT
-// trigger calling a UUID-generator procedure) and views can select from a
-// selectable stored procedure — Firebird validates those references at
-// CREATE time, so the procedure must already exist. Procedure-to-procedure
-// calls remain fine either way, since Firebird only validates those at
-// execution time.
+// Diff compares master against target using the default DropPolicyMirrorMaster.
 func Diff(master, target *schema.Schema) *Plan {
-	p := &Plan{}
+	return DiffWithOptions(master, target, Options{DropPolicy: DropPolicyMirrorMaster})
+}
 
+// DiffWithOptions compares master against target in deterministic dependency
+// order according to opts.
+func DiffWithOptions(master, target *schema.Schema, opts Options) *Plan {
+	p := &Plan{filter: opts.ObjectFilter}
+
+	// Phase 1: Global prerequisites (roles, external functions, domains, sequences, exceptions).
+	diffRoles(master, target, p)
+	diffUDFs(master, target, p)
 	diffDomains(master, target, p)
 	diffGenerators(master, target, p)
+	diffExceptions(master, target, p)
+
+	// Phase 2: Stale/replaced constraints and orphan teardowns in reverse
+	// dependency order (FKs and dependents first, base tables and globals last).
+	tablesBeingDropped := plannedOrphanTableDrops(master, target, opts.DropPolicy)
+	if opts.DropPolicy != DropPolicyAdditiveOnly {
+		diffOrphanedGrants(master, target, tablesBeingDropped, p)
+	}
+	diffOrphanedOrReplacedConstraints(master, target, opts.DropPolicy, tablesBeingDropped, p)
+	if opts.DropPolicy != DropPolicyAdditiveOnly {
+		diffOrphanedTriggers(master, target, tablesBeingDropped, p)
+		diffOrphanedViews(master, target, p)
+		diffOrphanedProcedures(master, target, p)
+		diffOrphanedIndexes(master, target, tablesBeingDropped, p)
+		diffOrphanedTables(master, target, opts.DropPolicy, p)
+		diffOrphanedExceptions(master, target, p)
+		diffOrphanedUDFs(master, target, p)
+		diffOrphanedRoles(master, target, p)
+	}
+
+	// Phase 3: Tables, columns, column positions, indexes and constraints.
 	diffTables(master, target, p)
-	// Orphan drops go dependents-first: a trigger or procedure that
-	// references an orphaned table blocks DROP TABLE with "cannot delete
-	// COLUMN ...: there are N dependencies" (confirmed live: TURNO/TURNO1
-	// failed to drop while an orphaned procedure still referenced them,
-	// and dropped cleanly once it was gone).
-	diffOrphanedTriggers(master, target, p)
-	diffOrphanedProcedures(master, target, p)
-	diffOrphanedTables(master, target, p)
 	diffColumnPositions(master, target, p)
 	diffIndexes(master, target, p)
-	diffOrphanedOrReplacedConstraints(master, target, p)
 	diffConstraints(master, target, p, "PRIMARY KEY", "UNIQUE")
 	diffConstraints(master, target, p, "FOREIGN KEY")
 	diffConstraints(master, target, p, "CHECK")
+
+	// Phase 4: Programmable objects (procedures before views/triggers) and grants.
 	diffProcedures(master, target, p)
 	diffViews(master, target, p)
 	diffTriggers(master, target, p)
@@ -49,8 +59,88 @@ func Diff(master, target *schema.Schema) *Plan {
 	return p
 }
 
+func plannedOrphanTableDrops(master, target *schema.Schema, policy DropPolicy) map[string]bool {
+	dropped := map[string]bool{}
+	if policy == DropPolicyAdditiveOnly {
+		return dropped
+	}
+	for _, name := range sortedKeys(target.Tables) {
+		if _, inMaster := master.Tables[name]; inMaster {
+			continue
+		}
+		tt := target.Tables[name]
+		if policy == DropPolicyMirrorSafe && !tt.IsEmpty {
+			continue
+		}
+		dropped[name] = true
+	}
+	return dropped
+}
+
+func diffRoles(master, target *schema.Schema, p *Plan) {
+	for _, name := range sortedKeys(master.Roles) {
+		if _, ok := target.Roles[name]; !ok {
+			p.addChange(Change{Kind: KindRoleCreate, Name: name, Role: master.Roles[name]})
+		}
+	}
+}
+
+func diffOrphanedRoles(master, target *schema.Schema, p *Plan) {
+	for _, name := range sortedKeys(target.Roles) {
+		if _, ok := master.Roles[name]; !ok {
+			p.addChange(Change{Kind: KindRoleDrop, Name: name, Role: target.Roles[name]})
+		}
+	}
+}
+
+func diffUDFs(master, target *schema.Schema, p *Plan) {
+	for _, name := range sortedKeys(master.UDFs) {
+		mu := master.UDFs[name]
+		tu, ok := target.UDFs[name]
+		if !ok {
+			p.addChange(Change{Kind: KindUDFCreate, Name: name, UDF: mu})
+			continue
+		}
+		if !udfsEqual(mu, tu) {
+			p.addWarning(Warning{
+				Reason:     "external function (UDF) exists on target with a different signature/entrypoint; not altered automatically",
+				ObjectName: name,
+				MasterDef:  fmt.Sprintf("module=%q entry=%q args=%d", mu.ModuleName, mu.EntryPoint, len(mu.Arguments)),
+				TargetDef:  fmt.Sprintf("module=%q entry=%q args=%d", tu.ModuleName, tu.EntryPoint, len(tu.Arguments)),
+			})
+		}
+	}
+}
+
+func diffOrphanedUDFs(master, target *schema.Schema, p *Plan) {
+	for _, name := range sortedKeys(target.UDFs) {
+		if _, ok := master.UDFs[name]; !ok {
+			p.addChange(Change{Kind: KindUDFDrop, Name: name, UDF: target.UDFs[name]})
+		}
+	}
+}
+
+func diffExceptions(master, target *schema.Schema, p *Plan) {
+	for _, name := range sortedKeys(master.Exceptions) {
+		me := master.Exceptions[name]
+		te, ok := target.Exceptions[name]
+		if !ok || te.Message != me.Message {
+			p.addChange(Change{Kind: KindExceptionCreateOrAlter, Name: name, Exception: me, ExistsOnTarget: ok})
+		}
+	}
+}
+
+func diffOrphanedExceptions(master, target *schema.Schema, p *Plan) {
+	for _, name := range sortedKeys(target.Exceptions) {
+		if _, ok := master.Exceptions[name]; !ok {
+			p.addChange(Change{Kind: KindExceptionDrop, Name: name, Exception: target.Exceptions[name]})
+		}
+	}
+}
+
 func diffDomains(master, target *schema.Schema, p *Plan) {
-	for name, d := range master.Domains {
+	for _, name := range sortedKeys(master.Domains) {
+		d := master.Domains[name]
 		td, ok := target.Domains[name]
 		if !ok {
 			p.addChange(Change{Kind: KindDomainCreate, Name: name, Domain: d})
@@ -68,23 +158,20 @@ func diffDomains(master, target *schema.Schema, p *Plan) {
 }
 
 func diffGenerators(master, target *schema.Schema, p *Plan) {
-	for name, g := range master.Generators {
+	for _, name := range sortedKeys(master.Generators) {
 		if _, ok := target.Generators[name]; ok {
-			continue // policy: never alter an existing generator's value
+			continue
 		}
-		p.addChange(Change{Kind: KindGeneratorCreate, Name: name, Generator: g})
+		p.addChange(Change{Kind: KindGeneratorCreate, Name: name, Generator: master.Generators[name]})
 	}
 }
 
 func diffTables(master, target *schema.Schema, p *Plan) {
-	for name, mt := range master.Tables {
+	for _, name := range sortedKeys(master.Tables) {
+		mt := master.Tables[name]
 		tt, ok := target.Tables[name]
 		if !ok {
 			p.addChange(Change{Kind: KindTableCreate, Name: name, TableName: name, Table: mt})
-			// CREATE TABLE doesn't carry descriptions, so emit them in the
-			// same plan — otherwise a freshly created table only gets its
-			// master descriptions on the NEXT run (observed live: a 1628-
-			// change sync left a 10-description residue).
 			if mt.Description != "" {
 				p.addChange(Change{Kind: KindTableDescriptionUpdate, Name: name, TableName: name, Description: mt.Description})
 			}
@@ -95,7 +182,7 @@ func diffTables(master, target *schema.Schema, p *Plan) {
 			}
 			continue
 		}
-		if mt.Description != tt.Description && mt.Description != "" {
+		if mt.Description != tt.Description {
 			p.addChange(Change{Kind: KindTableDescriptionUpdate, Name: name, TableName: name, Description: mt.Description})
 		}
 		diffColumns(mt, tt, p)
@@ -103,10 +190,42 @@ func diffTables(master, target *schema.Schema, p *Plan) {
 }
 
 func diffGrants(master, target *schema.Schema, p *Plan) {
-	for key, mg := range master.Grants {
+	for _, key := range sortedKeys(master.Grants) {
+		mg := master.Grants[key]
 		if _, ok := target.Grants[key]; !ok {
 			p.addChange(Change{Kind: KindGrantAdd, Name: mg.ObjectName, Grant: mg})
 		}
+	}
+}
+
+func diffOrphanedGrants(master, target *schema.Schema, droppedTables map[string]bool, p *Plan) {
+	for _, key := range sortedKeys(target.Grants) {
+		if _, ok := master.Grants[key]; ok {
+			continue
+		}
+		tg := target.Grants[key]
+		// Grants on objects being dropped whole go away with the object itself.
+		if droppedTables[tg.ObjectName] {
+			continue
+		}
+		if _, inTargetViews := target.Views[tg.ObjectName]; inTargetViews {
+			if _, inMasterViews := master.Views[tg.ObjectName]; !inMasterViews {
+				continue
+			}
+		}
+		if _, inTargetProcs := target.Procedures[tg.ObjectName]; inTargetProcs {
+			if _, inMasterProcs := master.Procedures[tg.ObjectName]; !inMasterProcs {
+				continue
+			}
+		}
+		if tg.Privilege == "MEMBER OF" {
+			if _, inTargetRoles := target.Roles[tg.ObjectName]; inTargetRoles {
+				if _, inMasterRoles := master.Roles[tg.ObjectName]; !inMasterRoles {
+					continue
+				}
+			}
+		}
+		p.addChange(Change{Kind: KindGrantRevoke, Name: tg.ObjectName, Grant: tg})
 	}
 }
 
@@ -118,8 +237,6 @@ func diffColumns(masterTable, targetTable *schema.Table, p *Plan) {
 			p.addChange(Change{
 				Kind: KindColumnAdd, Name: colName, TableName: masterTable.Name, Column: mc,
 			})
-			// ALTER TABLE ADD doesn't carry the description either — same
-			// same-plan emission as new tables above.
 			if mc.Description != "" {
 				p.addChange(Change{
 					Kind: KindColumnDescriptionUpdate, Name: colName, TableName: masterTable.Name, Description: mc.Description,
@@ -131,22 +248,9 @@ func diffColumns(masterTable, targetTable *schema.Table, p *Plan) {
 	}
 }
 
-// diffColumnPositions detects columns whose RDB$FIELD_POSITION on target
-// doesn't match where they'd sit if the table followed master's exact
-// column order — real legacy SQL (positional INSERT/SELECT without naming
-// columns) depends on this order matching, not just on the columns
-// existing. Only tables present on both sides are considered; a brand-new
-// table (KindTableCreate) is already built in master's exact order.
-//
-// Desired positions are computed from the *full* master.ColumnOrder, even
-// for columns target doesn't have yet: diffColumns (called earlier in
-// Diff, so its changes land earlier in Plan.Changes) always emits a
-// KindColumnAdd for any such column, so by the time this reposition change
-// executes the column already exists — Firebird just appended it at the
-// end, and this moves it to its real slot in the same run instead of
-// waiting for a second Sync to notice.
 func diffColumnPositions(master, target *schema.Schema, p *Plan) {
-	for name, mt := range master.Tables {
+	for _, name := range sortedKeys(master.Tables) {
+		mt := master.Tables[name]
 		tt, ok := target.Tables[name]
 		if !ok {
 			continue
@@ -161,9 +265,6 @@ func diffColumnPositions(master, target *schema.Schema, p *Plan) {
 			pos++
 		}
 
-		// Legacy columns target has but master no longer does (never
-		// removed, per policy) keep their relative order, pushed after
-		// every column master knows about.
 		for _, colName := range tt.ColumnOrder {
 			if _, ok := desired[colName]; ok {
 				continue
@@ -186,26 +287,22 @@ func diffColumnPositions(master, target *schema.Schema, p *Plan) {
 }
 
 func diffIndexes(master, target *schema.Schema, p *Plan) {
-	for name, mi := range master.Indexes {
+	for _, name := range sortedKeys(master.Indexes) {
+		mi := master.Indexes[name]
 		ti, ok := target.Indexes[name]
 		if !ok {
 			p.addChange(Change{Kind: KindIndexCreate, Name: name, TableName: mi.TableName, Index: mi})
 			continue
 		}
-		if !stringSlicesEqual(mi.Columns, ti.Columns) || mi.Unique != ti.Unique || mi.Descending != ti.Descending {
-			// An index holds no data, so a definition mismatch is fixed with
-			// DROP INDEX + CREATE INDEX — same rationale as constraints and
-			// views. Exception: when master's index is UNIQUE, the CREATE can
-			// fail against duplicate rows already on target, which would leave
-			// target with no index at all after the DROP — keep the working
-			// old one and warn instead (same guardrail as PK replacement).
+		if !stringSlicesEqual(mi.Columns, ti.Columns) || mi.Unique != ti.Unique ||
+			mi.Descending != ti.Descending || mi.Expression != ti.Expression {
 			if mi.Unique {
 				p.addWarning(Warning{
 					Reason:     "index exists on target with a different definition; master's is UNIQUE, so it is not recreated automatically (existing data could violate it)",
 					TableName:  mi.TableName,
 					ObjectName: name,
-					MasterDef:  fmt.Sprintf("unique=%v desc=%v columns=%v", mi.Unique, mi.Descending, mi.Columns),
-					TargetDef:  fmt.Sprintf("unique=%v desc=%v columns=%v", ti.Unique, ti.Descending, ti.Columns),
+					MasterDef:  fmt.Sprintf("unique=%v desc=%v columns=%v expr=%q", mi.Unique, mi.Descending, mi.Columns, mi.Expression),
+					TargetDef:  fmt.Sprintf("unique=%v desc=%v columns=%v expr=%q", ti.Unique, ti.Descending, ti.Columns, ti.Expression),
 				})
 				continue
 			}
@@ -214,20 +311,19 @@ func diffIndexes(master, target *schema.Schema, p *Plan) {
 	}
 }
 
-// diffConstraints emits constraints of the given RDB$CONSTRAINT_TYPE values
-// that target doesn't have an *exact* match for. Called once per dependency
-// phase (see Diff) so PK/UNIQUE land before FOREIGN KEY, which lands before
-// CHECK. diffOrphanedOrReplacedConstraints (called earlier) already dropped
-// any stale version of these on target, so "no exact match" here always
-// means "doesn't exist at all right now" — a plain create.
-//
-// PK/UNIQUE/FOREIGN KEY constraints are matched structurally (by table +
-// column list, plus ref table/columns/rules for FK) rather than by name:
-// Firebird auto-generates names like "INTEG_943" for unnamed constraints,
-// and those counters are per-database, so the same logical constraint
-// created independently on master and target will almost never share a
-// name. CHECK constraints are matched by name (normally explicitly named by
-// the developer) plus source text.
+func diffOrphanedIndexes(master, target *schema.Schema, droppedTables map[string]bool, p *Plan) {
+	for _, name := range sortedKeys(target.Indexes) {
+		if _, ok := master.Indexes[name]; ok {
+			continue
+		}
+		ti := target.Indexes[name]
+		if droppedTables[ti.TableName] {
+			continue
+		}
+		p.addChange(Change{Kind: KindIndexDrop, Name: name, TableName: ti.TableName, Index: ti})
+	}
+}
+
 func diffConstraints(master, target *schema.Schema, p *Plan, types ...string) {
 	wanted := make(map[string]bool, len(types))
 	for _, t := range types {
@@ -237,7 +333,8 @@ func diffConstraints(master, target *schema.Schema, p *Plan, types ...string) {
 	targetPKByTable := map[string]*schema.Constraint{}
 	targetUniqueByKey := map[string]*schema.Constraint{}
 	targetFKByKey := map[string]*schema.Constraint{}
-	for _, tc := range target.Constraints {
+	for _, tName := range sortedKeys(target.Constraints) {
+		tc := target.Constraints[tName]
 		switch tc.Type {
 		case "PRIMARY KEY":
 			targetPKByTable[tc.TableName] = tc
@@ -248,7 +345,8 @@ func diffConstraints(master, target *schema.Schema, p *Plan, types ...string) {
 		}
 	}
 
-	for name, mc := range master.Constraints {
+	for _, name := range sortedKeys(master.Constraints) {
+		mc := master.Constraints[name]
 		if !wanted[mc.Type] {
 			continue
 		}
@@ -258,20 +356,22 @@ func diffConstraints(master, target *schema.Schema, p *Plan, types ...string) {
 		case "PRIMARY KEY":
 			if existing, ok := targetPKByTable[mc.TableName]; ok && stringSlicesEqual(existing.Columns, mc.Columns) {
 				if existing.Name == mc.Name || (isSystemConstraintName(mc.Name) && isSystemConstraintName(existing.Name)) {
-					continue // exact match or both auto-generated system names on same columns
+					continue
+				}
+				if missing := nullableColumnsForPK(master, target, mc.TableName, mc.Columns); len(missing) > 0 {
+					p.addWarning(Warning{
+						Reason:     "primary key requires NOT NULL columns, but target has nullable column(s) that cannot be flipped safely",
+						TableName:  mc.TableName,
+						ObjectName: name,
+						MasterDef:  fmt.Sprintf("columns=%v", mc.Columns),
+						TargetDef:  fmt.Sprintf("nullable columns=%v", missing),
+					})
+					continue
 				}
 				p.addChange(Change{Kind: KindConstraintDrop, Name: existing.Name, TableName: mc.TableName, Constraint: existing})
-			}
-			// A PRIMARY KEY requires every one of its columns to be NOT
-			// NULL. If the table already exists on target with one of
-			// those columns still nullable, creating the PK would fail —
-			// confirmed running this tool against a real production
-			// database. This tool never flips NULL -> NOT NULL on an
-			// existing column (see rules.go), so skip and warn instead of
-			// attempting a PK that's doomed to fail.
-			if missing := nullableColumnsOnTarget(target, p, mc.TableName, mc.Columns); len(missing) > 0 {
+			} else if missing := nullableColumnsForPK(master, target, mc.TableName, mc.Columns); len(missing) > 0 {
 				p.addWarning(Warning{
-					Reason:     "primary key requires NOT NULL columns, but target has nullable column(s) and this tool never flips NULL -> NOT NULL",
+					Reason:     "primary key requires NOT NULL columns, but target has nullable column(s) that cannot be flipped safely",
 					TableName:  mc.TableName,
 					ObjectName: name,
 					MasterDef:  fmt.Sprintf("columns=%v", mc.Columns),
@@ -289,7 +389,7 @@ func diffConstraints(master, target *schema.Schema, p *Plan, types ...string) {
 
 		case "FOREIGN KEY":
 			if _, ok := targetFKByKey[fkConstraintKey(mc)]; ok {
-				continue // exact match, including ON UPDATE/DELETE rules
+				continue
 			}
 			kind = KindConstraintAddFK
 			if _, ok := target.Tables[mc.RefTableName]; !ok {
@@ -301,9 +401,6 @@ func diffConstraints(master, target *schema.Schema, p *Plan, types ...string) {
 					})
 					continue
 				}
-				// Referenced table is missing on target today but master has
-				// it, so it will be created earlier in this same plan run
-				// (table-create phase runs before constraints) — proceed.
 			}
 
 		case "CHECK":
@@ -320,122 +417,140 @@ func diffConstraints(master, target *schema.Schema, p *Plan, types ...string) {
 	}
 }
 
-// diffOrphanedOrReplacedConstraints drops any target PK/UNIQUE/FOREIGN
-// KEY/CHECK constraint that no longer has an exact match on master — either
-// because master genuinely removed it, or because master's version of it
-// changed (different columns, different FK target/rules, different CHECK
-// source). Constraints hold no data (they're rules about data already
-// there), so dropping a stale one is safe; diffConstraints (called right
-// after) then creates whatever master wants that target is now missing.
-//
-// Order matters: FK drops happen first, since an existing FK can block
-// dropping the PK/UNIQUE it references; nothing depends on a PK/UNIQUE or
-// CHECK the way things depend on each other's presence here, so their
-// relative order doesn't matter.
-func diffOrphanedOrReplacedConstraints(master, target *schema.Schema, p *Plan) {
+func diffOrphanedOrReplacedConstraints(master, target *schema.Schema, policy DropPolicy, droppedTables map[string]bool, p *Plan) {
 	masterPKColumnsByTable := map[string][]string{}
 	masterUniqueKeys := map[string]bool{}
 	masterFKKeys := map[string]bool{}
+	masterHasFKOnTableCols := map[string]bool{}
+	masterHasUniqueOnTable := map[string]bool{}
 	masterCheckSourceByName := map[string]string{}
-	for _, mc := range master.Constraints {
+
+	for _, name := range sortedKeys(master.Constraints) {
+		mc := master.Constraints[name]
 		switch mc.Type {
 		case "PRIMARY KEY":
 			masterPKColumnsByTable[mc.TableName] = mc.Columns
 		case "UNIQUE":
 			masterUniqueKeys[uniqueConstraintKey(mc)] = true
+			masterHasUniqueOnTable[mc.TableName] = true
 		case "FOREIGN KEY":
 			masterFKKeys[fkConstraintKey(mc)] = true
+			masterHasFKOnTableCols[mc.TableName+"|"+strings.Join(mc.Columns, ",")] = true
 		case "CHECK":
 			masterCheckSourceByName[mc.Name] = mc.CheckSource
 		}
 	}
 
-	// Constraints on a table that diffOrphanedTables is about to drop whole
-	// go away together with the table — emitting a separate DROP CONSTRAINT
-	// for them only produces a guaranteed "Table unknown" error after the
-	// table drop runs (confirmed live: 19 such cascade errors in one run).
-	droppedWithTable := func(tableName string) bool {
-		if _, inMaster := master.Tables[tableName]; inMaster {
-			return false
-		}
-		_, inTarget := target.Tables[tableName]
-		return inTarget
-	}
+	targetKeys := sortedKeys(target.Constraints)
 
-	for _, tc := range target.Constraints {
-		if tc.Type != "FOREIGN KEY" || droppedWithTable(tc.TableName) {
+	// 1. FOREIGN KEY drops first (can unblock PK/UNIQUE drops and cross-table orphan table drops).
+	for _, name := range targetKeys {
+		tc := target.Constraints[name]
+		if tc.Type != "FOREIGN KEY" {
 			continue
+		}
+		// If the owning table is being dropped, we skip its internal constraints,
+		// EXCEPT cross-table FKs pointing to another table being dropped (dropping
+		// the FK first breaks mutual or reverse-ordered FK dependencies between orphan tables).
+		if droppedTables[tc.TableName] {
+			if !(droppedTables[tc.RefTableName] && tc.RefTableName != tc.TableName) {
+				continue
+			}
 		}
 		if masterFKKeys[fkConstraintKey(tc)] {
 			continue
 		}
+		isReplacement := masterHasFKOnTableCols[tc.TableName+"|"+strings.Join(tc.Columns, ",")]
+		if policy == DropPolicyAdditiveOnly && !isReplacement {
+			continue
+		}
 		p.addChange(Change{Kind: KindConstraintDrop, Name: tc.Name, TableName: tc.TableName, Constraint: tc})
 	}
-	for _, tc := range target.Constraints {
-		if tc.Type != "PRIMARY KEY" || droppedWithTable(tc.TableName) {
+
+	// 2. PRIMARY KEY drops.
+	for _, name := range targetKeys {
+		tc := target.Constraints[name]
+		if tc.Type != "PRIMARY KEY" || droppedTables[tc.TableName] {
 			continue
 		}
 		want, hasWant := masterPKColumnsByTable[tc.TableName]
 		if hasWant && stringSlicesEqual(want, tc.Columns) {
-			continue // exact match already
+			continue
 		}
-		if hasWant && len(nullableColumnsOnTarget(target, p, tc.TableName, want)) > 0 {
-			// The replacement PK can't be created yet (some of its columns
-			// are still nullable on target, and this tool never flips
-			// NULL -> NOT NULL — see diffConstraints' matching warning).
-			// Dropping the stale PK now would leave the table with no PK
-			// at all until a future run, which is worse than the
-			// mismatched-but-present PK it has today — so leave it alone.
+		if !hasWant && policy == DropPolicyAdditiveOnly {
+			continue
+		}
+		if hasWant && len(nullableColumnsForPK(master, target, tc.TableName, want)) > 0 {
 			continue
 		}
 		p.addChange(Change{Kind: KindConstraintDrop, Name: tc.Name, TableName: tc.TableName, Constraint: tc})
 	}
-	for _, tc := range target.Constraints {
-		if tc.Type != "UNIQUE" || droppedWithTable(tc.TableName) {
+
+	// 3. UNIQUE drops.
+	for _, name := range targetKeys {
+		tc := target.Constraints[name]
+		if tc.Type != "UNIQUE" || droppedTables[tc.TableName] {
 			continue
 		}
 		if masterUniqueKeys[uniqueConstraintKey(tc)] {
 			continue
 		}
-		p.addChange(Change{Kind: KindConstraintDrop, Name: tc.Name, TableName: tc.TableName, Constraint: tc})
-	}
-	for _, tc := range target.Constraints {
-		if tc.Type != "CHECK" || droppedWithTable(tc.TableName) {
+		if policy == DropPolicyAdditiveOnly && !masterHasUniqueOnTable[tc.TableName] {
 			continue
 		}
-		if src, ok := masterCheckSourceByName[tc.Name]; ok && src == tc.CheckSource {
+		p.addChange(Change{Kind: KindConstraintDrop, Name: tc.Name, TableName: tc.TableName, Constraint: tc})
+	}
+
+	// 4. CHECK drops.
+	for _, name := range targetKeys {
+		tc := target.Constraints[name]
+		if tc.Type != "CHECK" || droppedTables[tc.TableName] {
+			continue
+		}
+		src, hasMaster := masterCheckSourceByName[tc.Name]
+		if hasMaster && src == tc.CheckSource {
+			continue
+		}
+		if !hasMaster && policy == DropPolicyAdditiveOnly {
 			continue
 		}
 		p.addChange(Change{Kind: KindConstraintDrop, Name: tc.Name, TableName: tc.TableName, Constraint: tc})
 	}
 }
 
-// nullableColumnsOnTarget returns which of columns are already present on
-// target's tableName but still nullable there. A missing table (to be
-// created fresh, matching master) or a missing column (to be added fresh,
-// matching master) are never a problem — only an existing nullable column is.
-func nullableColumnsOnTarget(target *schema.Schema, p *Plan, tableName string, columns []string) []string {
+// nullableColumnsForPK determines whether any of columns on tableName will
+// still be nullable by the time PK creation runs. Because diffOrphanedOrReplacedConstraints
+// runs before diffTables, we inspect master's column definition directly to
+// predict whether diffColumns will emit KindColumnNullFlagSet for that column.
+func nullableColumnsForPK(master, target *schema.Schema, tableName string, columns []string) []string {
 	tt, ok := target.Tables[tableName]
 	if !ok {
 		return nil
 	}
+	mt := master.Tables[tableName]
+	inMasterOrder := map[string]bool{}
+	if mt != nil {
+		for _, col := range mt.ColumnOrder {
+			inMasterOrder[col] = true
+		}
+	}
+
 	var nullable []string
 	for _, colName := range columns {
 		tc, ok := tt.Columns[colName]
-		if !ok {
+		if !ok || tc.NotNull {
 			continue
 		}
-		if !tc.NotNull {
-			beingSet := false
-			for _, ch := range p.Changes {
-				if ch.Kind == KindColumnNullFlagSet && ch.TableName == tableName && ch.Name == colName {
-					beingSet = true
-					break
+		willBeSetNotNull := false
+		if mt != nil && inMasterOrder[colName] {
+			if mc, exists := mt.Columns[colName]; exists && mc.NotNull && mc.ComputedSource == "" && tc.ComputedSource == "" {
+				if tt.IsEmpty || !tc.HasNulls {
+					willBeSetNotNull = true
 				}
 			}
-			if !beingSet {
-				nullable = append(nullable, colName)
-			}
+		}
+		if !willBeSetNotNull {
+			nullable = append(nullable, colName)
 		}
 	}
 	return nullable
@@ -445,18 +560,14 @@ func uniqueConstraintKey(c *schema.Constraint) string {
 	return c.TableName + "|" + strings.Join(c.Columns, ",")
 }
 
-// fkConstraintKey identifies a foreign key by everything that matters for
-// an exact match: source table/columns, referenced table/columns, and the
-// ON UPDATE/ON DELETE rules. A same-columns FK with a different rule (e.g.
-// dropping "ON UPDATE CASCADE") is a real difference — confirmed running
-// this tool against a real production database — not just a rename.
 func fkConstraintKey(c *schema.Constraint) string {
 	return c.TableName + "|" + strings.Join(c.Columns, ",") + "|" + c.RefTableName + "|" +
 		strings.Join(c.RefColumns, ",") + "|" + c.UpdateRule + "|" + c.DeleteRule
 }
 
 func diffViews(master, target *schema.Schema, p *Plan) {
-	for name, mv := range master.Views {
+	for _, name := range sortedKeys(master.Views) {
+		mv := master.Views[name]
 		tv, ok := target.Views[name]
 		if !ok || !viewsEqual(mv, tv) {
 			p.addChange(Change{Kind: KindViewCreateOrAlter, Name: name, View: mv, ExistsOnTarget: ok})
@@ -464,19 +575,29 @@ func diffViews(master, target *schema.Schema, p *Plan) {
 	}
 }
 
-// viewsEqual compares stored source text byte-for-byte. pkg/ddl guarantees
-// this is reachable even for views whose body had to be rewritten (bare
-// "SELECT *" over a table that has since gained columns): after creating
-// the view with the rewritten body it patches RDB$VIEW_SOURCE back to
-// master's original text. A target still carrying a rewritten source from
-// an earlier version of this tool therefore gets recreated exactly once,
-// which heals its stored source into the byte-identical form.
+func diffOrphanedViews(master, target *schema.Schema, p *Plan) {
+	for _, name := range sortedKeys(target.Views) {
+		if _, ok := master.Views[name]; !ok {
+			p.addChange(Change{Kind: KindViewDrop, Name: name, View: target.Views[name]})
+		}
+	}
+}
+
 func viewsEqual(mv, tv *schema.View) bool {
 	return mv.Source == tv.Source
 }
 
 func diffTriggers(master, target *schema.Schema, p *Plan) {
-	for name, mt := range master.Triggers {
+	for _, name := range sortedKeys(master.Triggers) {
+		mt := master.Triggers[name]
+		if mt.Phase == "" && mt.Event == "" && mt.RawType != 0 {
+			p.addWarning(Warning{
+				Reason:     fmt.Sprintf("trigger uses unsupported RDB$TRIGGER_TYPE=%d; skipped to avoid invalid DDL", mt.RawType),
+				TableName:  mt.TableName,
+				ObjectName: name,
+			})
+			continue
+		}
 		tt, ok := target.Triggers[name]
 		if !ok || tt.Source != mt.Source || tt.Phase != mt.Phase || tt.Event != mt.Event || tt.Sequence != mt.Sequence || tt.Active != mt.Active {
 			p.addChange(Change{Kind: KindTriggerCreateOrAlter, Name: name, TableName: mt.TableName, Trigger: mt})
@@ -484,29 +605,22 @@ func diffTriggers(master, target *schema.Schema, p *Plan) {
 	}
 }
 
-// diffOrphanedTriggers drops triggers that exist on target but not on
-// master — same mirror-master policy as orphaned procedures and tables. A
-// trigger holds no data, so the drop is safe. Triggers on a table that is
-// itself being dropped as an orphan are skipped: the table drop already
-// removes them, and a later DROP TRIGGER would just fail.
-func diffOrphanedTriggers(master, target *schema.Schema, p *Plan) {
-	for name, tt := range target.Triggers {
+func diffOrphanedTriggers(master, target *schema.Schema, droppedTables map[string]bool, p *Plan) {
+	for _, name := range sortedKeys(target.Triggers) {
 		if _, ok := master.Triggers[name]; ok {
 			continue
 		}
-		if tt.TableName != "" {
-			if _, tableInMaster := master.Tables[tt.TableName]; !tableInMaster {
-				if _, tableInTarget := target.Tables[tt.TableName]; tableInTarget {
-					continue // dropped together with its orphaned table
-				}
-			}
+		tt := target.Triggers[name]
+		if tt.TableName != "" && droppedTables[tt.TableName] {
+			continue
 		}
 		p.addChange(Change{Kind: KindTriggerDrop, Name: name, TableName: tt.TableName, Trigger: tt})
 	}
 }
 
 func diffProcedures(master, target *schema.Schema, p *Plan) {
-	for name, mp := range master.Procedures {
+	for _, name := range sortedKeys(master.Procedures) {
+		mp := master.Procedures[name]
 		tp, ok := target.Procedures[name]
 		if !ok {
 			p.addChange(Change{Kind: KindProcedureCreateOrAlter, Name: name, Procedure: mp})
@@ -515,23 +629,33 @@ func diffProcedures(master, target *schema.Schema, p *Plan) {
 		if tp.Source == mp.Source && paramsEqual(mp.InputParams, tp.InputParams) && paramsEqual(mp.OutputParams, tp.OutputParams) {
 			continue
 		}
-		p.addChange(Change{Kind: KindProcedureCreateOrAlter, Name: name, Procedure: mp})
+		p.addChange(Change{Kind: KindProcedureCreateOrAlter, Name: name, Procedure: mp, ExistsOnTarget: true})
 	}
 }
 
 func diffOrphanedProcedures(master, target *schema.Schema, p *Plan) {
-	for name, tp := range target.Procedures {
+	for _, name := range sortedKeys(target.Procedures) {
 		if _, ok := master.Procedures[name]; !ok {
-			p.addChange(Change{Kind: KindProcedureDrop, Name: name, Procedure: tp})
+			p.addChange(Change{Kind: KindProcedureDrop, Name: name, Procedure: target.Procedures[name]})
 		}
 	}
 }
 
-func diffOrphanedTables(master, target *schema.Schema, p *Plan) {
-	for name, tt := range target.Tables {
-		if _, ok := master.Tables[name]; !ok {
-			p.addChange(Change{Kind: KindTableDrop, Name: name, TableName: name, Table: tt})
+func diffOrphanedTables(master, target *schema.Schema, policy DropPolicy, p *Plan) {
+	for _, name := range sortedKeys(target.Tables) {
+		if _, ok := master.Tables[name]; ok {
+			continue
 		}
+		tt := target.Tables[name]
+		if policy == DropPolicyMirrorSafe && !tt.IsEmpty {
+			p.addWarning(Warning{
+				Reason:     "orphaned table on target contains rows; skipped under MirrorSafe policy",
+				TableName:  name,
+				ObjectName: name,
+			})
+			continue
+		}
+		p.addChange(Change{Kind: KindTableDrop, Name: name, TableName: name, Table: tt})
 	}
 }
 

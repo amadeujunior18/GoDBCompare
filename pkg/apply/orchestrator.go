@@ -2,6 +2,7 @@
 package apply
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -9,84 +10,113 @@ import (
 	"godbcompare/internal/fbclient"
 	"godbcompare/pkg/ddl"
 	"godbcompare/pkg/diff"
+	"godbcompare/pkg/schema"
 )
 
-// Apply executes plan.Changes against target, in the dependency order they
-// already appear in (see pkg/diff.Diff). Each DDL statement runs in its own
-// transaction, committed immediately: Firebird's DDL metadata only becomes
-// visible to later statements once committed (e.g. a generator must be
-// committed before a trigger referencing it can be created), and a failure
-// on one statement must never roll back changes already applied earlier in
-// the run — see the plan doc's commit-per-statement policy. Most changes
-// render to exactly one statement (see pkg/ddl.Generate); a few (e.g.
-// replacing an existing view) render to more, executed in order.
-//
-// View and procedure changes are batched and retried across passes (see
-// applyWithRetry): a view can select from another new view or procedure in
-// the same plan, and a procedure can call another new procedure — with no
-// fixed creation order available for those cases, whatever fails is retried
-// as long as each pass makes progress.
-//
-// When verifyRowCounts is true, Apply takes a row-count snapshot of every
-// target table before and after applying the plan, and reports any table
-// whose count went down in Result.RowCountDrops — a safety net against
-// unexpected data loss, on top of this tool's existing never-DROP-tables
-// policy. This costs one SELECT COUNT(*) per table, twice; pass false to
-// skip it entirely on large databases where that scan cost isn't wanted.
+const (
+	lockConflictRetries = 5
+	lockConflictDelay   = 150 * time.Millisecond
+)
+
+// Apply executes plan.Changes against target using default options and an
+// uncancelled background context.
 func Apply(target *fbclient.Connection, plan *diff.Plan, verifyRowCounts bool) (*Result, error) {
+	return ApplyWithContext(context.Background(), target, plan, ApplyOptions{
+		VerifyRowCounts: verifyRowCounts,
+	})
+}
+
+// ApplyWithContext executes plan.Changes against target honoring ctx and opts.
+func ApplyWithContext(ctx context.Context, target *fbclient.Connection, plan *diff.Plan, opts ApplyOptions) (*Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	result := &Result{Skipped: plan.Warnings}
 
 	var beforeCounts map[string]int64
-	if verifyRowCounts {
+	if opts.VerifyRowCounts {
 		var err error
-		beforeCounts, err = countAllTables(target)
+		beforeCounts, err = countAllTables(ctx, target)
 		if err != nil {
 			return nil, fmt.Errorf("apply: count rows before: %w", err)
 		}
 	}
 
-	var retryBatch []diff.Change
-	flushRetryBatch := func() error {
-		if len(retryBatch) == 0 {
+	r := &runner{
+		ctx:        ctx,
+		target:     target,
+		opts:       opts,
+		result:     result,
+		totalSteps: len(plan.Changes),
+	}
+
+	type batchMode int
+	const (
+		batchNone batchMode = iota
+		batchOrphanDrops
+		batchCallables
+	)
+
+	var currentMode batchMode
+	var batch []diff.Change
+
+	flushBatch := func() error {
+		if len(batch) == 0 {
 			return nil
 		}
-		err := applyWithRetry(target, retryBatch, result)
-		retryBatch = nil
-		return err
+		allowStubs := currentMode == batchCallables
+		items := batch
+		batch = nil
+		currentMode = batchNone
+		return r.applyWithRetry(items, allowStubs)
+	}
+
+	modeFor := func(k diff.ChangeKind) batchMode {
+		if k == diff.KindViewCreateOrAlter || k == diff.KindProcedureCreateOrAlter {
+			return batchCallables
+		}
+		if k.IsOrphanDrop() {
+			return batchOrphanDrops
+		}
+		return batchNone
 	}
 
 	for _, change := range plan.Changes {
-		// Procedures and views join one shared retry pool: a procedure can
-		// call another procedure created in this same plan (Firebird
-		// validates EXECUTE PROCEDURE at CREATE time — confirmed live:
-		// SP_RECEPCAO_ITEM failed with "Procedure unknown" because its
-		// callee happened to come later in the plan), a view can select
-		// from another new view, and views/procedures can reference each
-		// other — with no fixed order available, retry-until-no-progress
-		// converges for all of these.
-		if change.Kind == diff.KindViewCreateOrAlter || change.Kind == diff.KindProcedureCreateOrAlter {
-			retryBatch = append(retryBatch, change)
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+
+		m := modeFor(change.Kind)
+		if m != batchNone {
+			if currentMode != m {
+				if err := flushBatch(); err != nil {
+					return result, err
+				}
+				currentMode = m
+			}
+			batch = append(batch, change)
 			continue
 		}
-		if err := flushRetryBatch(); err != nil {
+
+		if err := flushBatch(); err != nil {
 			return result, err
 		}
 
 		stmts, err := ddl.Generate(change)
 		if err != nil {
-			result.Errors = append(result.Errors, AppliedError{Change: change, Err: err})
+			r.recordError(change, "", err)
 			continue
 		}
-		if err := applyOne(target, change, stmts, result); err != nil {
+		if err := r.applyOne(change, stmts); err != nil {
 			return result, err
 		}
 	}
-	if err := flushRetryBatch(); err != nil {
+	if err := flushBatch(); err != nil {
 		return result, err
 	}
 
-	if verifyRowCounts {
-		afterCounts, err := countAllTables(target)
+	if opts.VerifyRowCounts {
+		afterCounts, err := countAllTables(ctx, target)
 		if err != nil {
 			return result, fmt.Errorf("apply: count rows after: %w", err)
 		}
@@ -98,33 +128,47 @@ func Apply(target *fbclient.Connection, plan *diff.Plan, verifyRowCounts bool) (
 	return result, nil
 }
 
-// lockConflictRetries/lockConflictDelay bound the retry-on-transient-lock-
-// conflict behavior in executeDDL: Firebird's metadata lock manager can
-// occasionally report a spurious same-attachment "lock conflict ... Acquire
-// lock for relation (RDB$RELATIONS) failed" when DDL statements fire in
-// rapid succession — confirmed running this tool against a real production
-// database, where it surfaced on different statements across otherwise
-// identical runs. It's transient, not a logic error, so a short retry
-// clears it; this never masks a genuine, persistent failure since we still
-// report the error after exhausting retries.
-const (
-	lockConflictRetries = 5
-	lockConflictDelay   = 150 * time.Millisecond
-)
+type runner struct {
+	ctx        context.Context
+	target     *fbclient.Connection
+	opts       ApplyOptions
+	result     *Result
+	totalSteps int
+	completed  int
+}
+
+func (r *runner) notifyProgress(c diff.Change, err error) {
+	r.completed++
+	if r.opts.OnProgress != nil {
+		r.opts.OnProgress(ProgressEvent{
+			Index:  r.completed,
+			Total:  r.totalSteps,
+			Change: c,
+			Err:    err,
+		})
+	}
+}
+
+func (r *runner) recordApplied(c diff.Change) {
+	r.result.Applied = append(r.result.Applied, c)
+	r.notifyProgress(c, nil)
+}
+
+func (r *runner) recordError(c diff.Change, sql string, err error) {
+	r.result.Errors = append(r.result.Errors, AppliedError{Change: c, SQL: sql, Err: err})
+	r.notifyProgress(c, err)
+}
 
 func isLockConflict(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "lock conflict")
 }
 
-// executeDDL runs sql against target in its own transaction, retrying on a
-// transient lock conflict (see above). A non-nil fatalErr means the
-// connection itself is unusable (Begin failed) and the caller should abort
-// the whole Apply run; a non-nil ddlErr means just this statement failed
-// (a schema-level problem) and is safe to record or retry at the change
-// level (see applyWithRetry).
-func executeDDL(target *fbclient.Connection, sql string) (ddlErr, fatalErr error) {
+func (r *runner) executeDDL(sql string) (ddlErr, fatalErr error) {
 	for attempt := 1; attempt <= lockConflictRetries; attempt++ {
-		ddlErr, fatalErr = executeDDLOnce(target, sql)
+		if err := r.ctx.Err(); err != nil {
+			return nil, err
+		}
+		ddlErr, fatalErr = r.executeDDLOnce(sql)
 		if !isLockConflict(ddlErr) && !isLockConflict(fatalErr) {
 			return ddlErr, fatalErr
 		}
@@ -135,8 +179,8 @@ func executeDDL(target *fbclient.Connection, sql string) (ddlErr, fatalErr error
 	return ddlErr, fatalErr
 }
 
-func executeDDLOnce(target *fbclient.Connection, sql string) (ddlErr, fatalErr error) {
-	tx, err := target.Begin()
+func (r *runner) executeDDLOnce(sql string) (ddlErr, fatalErr error) {
+	tx, err := r.target.BeginDDL(r.opts.LockTimeoutSeconds)
 	if err != nil {
 		return nil, fmt.Errorf("apply: begin transaction: %w", err)
 	}
@@ -145,14 +189,6 @@ func executeDDLOnce(target *fbclient.Connection, sql string) (ddlErr, fatalErr e
 		_ = tx.Rollback()
 		return err, nil
 	}
-	// Some DDL failures (e.g. a PRIMARY KEY whose column already contains
-	// a null value) only surface at commit time, not at execute time.
-	// Found running this tool against a real production database: leaving
-	// the transaction un-rolled-back here left the connection unable to
-	// acquire any further metadata lock (RDB$RELATIONS) for the rest of
-	// the run — every subsequent statement failed with "lock conflict on
-	// no wait transaction", even after retries, since nothing was actually
-	// transient about it. Rolling back here clears it.
 	if err := tx.Commit(); err != nil {
 		_ = tx.Rollback()
 		return err, nil
@@ -160,90 +196,127 @@ func executeDDLOnce(target *fbclient.Connection, sql string) (ddlErr, fatalErr e
 	return nil, nil
 }
 
-// applyOne executes every statement for change in order, each in its own
-// transaction, stopping at the first failure.
-func applyOne(target *fbclient.Connection, change diff.Change, stmts []string, result *Result) error {
+func (r *runner) applyOne(change diff.Change, stmts []string) error {
+	// Defense-in-depth guardrail: never flip RDB$NULL_FLAG=1 directly in the
+	// system catalog if the target table currently holds NULL rows in that
+	// column, since Firebird does not enforce row checks on system-table
+	// UPDATEs and a NULL in a NOT NULL column breaks future gbak restores.
+	if change.Kind == diff.KindColumnNullFlagSet {
+		hasNulls, err := schema.TableColumnHasNulls(r.target, change.TableName, change.Name)
+		if err != nil {
+			r.recordError(change, "", fmt.Errorf("apply: check NULL values on %s.%s: %w", change.TableName, change.Name, err))
+			return nil
+		}
+		if hasNulls {
+			sql := ""
+			if len(stmts) > 0 {
+				sql = stmts[0]
+			}
+			r.recordError(change, sql, fmt.Errorf("cannot set %s.%s to NOT NULL: column contains NULL values", change.TableName, change.Name))
+			return nil
+		}
+	}
+
 	for _, sql := range stmts {
-		ddlErr, fatalErr := executeDDL(target, sql)
+		ddlErr, fatalErr := r.executeDDL(sql)
 		if fatalErr != nil {
 			return fatalErr
 		}
 		if ddlErr != nil {
-			result.Errors = append(result.Errors, AppliedError{Change: change, SQL: sql, Err: ddlErr})
+			r.recordError(change, sql, ddlErr)
 			return nil
 		}
 	}
-	result.Applied = append(result.Applied, change)
+	r.recordApplied(change)
 	return nil
 }
 
-// applyWithRetry applies a batch of view/procedure changes, retrying
-// failures across passes: a view can select from another new view (or
-// selectable procedure) in the same plan, and a procedure can EXECUTE
-// another new procedure — Firebird validates all of these at CREATE time,
-// so the referenced object must already exist. There's no fixed dependency
-// order available (cross-references aren't modeled), so this just keeps
-// retrying whatever hasn't succeeded yet as long as a pass makes progress,
-// and gives up — recording permanent errors — once a full pass changes
-// nothing.
-//
-// Progress is tracked per statement, not per change: a view change that
-// replaces an existing one renders as [DROP VIEW, CREATE VIEW] (see
-// view.go), and if DROP succeeds but CREATE fails (e.g. because it depends
-// on another view not yet created), a retry must not re-run DROP — the view
-// is already gone. Each pendingView remembers how many of its statements
-// already succeeded and only replays the rest.
-func applyWithRetry(target *fbclient.Connection, views []diff.Change, result *Result) error {
-	type pendingView struct {
+// applyWithRetry executes a batch of mutually dependent changes across passes
+// until all succeed or a pass makes no progress. When allowProcedureStubs is
+// true and a pass stalls with pending stored procedures, it makes a one-time
+// pass creating empty procedure stubs (registering new parameter signatures)
+// to break circular calls and in-use signature transitions.
+func (r *runner) applyWithRetry(changes []diff.Change, allowProcedureStubs bool) error {
+	type pendingItem struct {
+		key       string
 		change    diff.Change
 		remaining []string
 	}
 
-	var pending []pendingView
-	for _, change := range views {
+	var pending []pendingItem
+	for i, change := range changes {
 		stmts, err := ddl.Generate(change)
 		if err != nil {
-			result.Errors = append(result.Errors, AppliedError{Change: change, Err: err})
+			r.recordError(change, "", err)
 			continue
 		}
-		pending = append(pending, pendingView{change: change, remaining: stmts})
+		key := fmt.Sprintf("%d:%s:%s", i, change.Kind, change.Name)
+		pending = append(pending, pendingItem{key: key, change: change, remaining: stmts})
 	}
 
 	lastErr := make(map[string]error, len(pending))
 	lastSQL := make(map[string]string, len(pending))
+	stubsAttempted := false
 
 	for len(pending) > 0 {
-		var stillPending []pendingView
+		if err := r.ctx.Err(); err != nil {
+			return err
+		}
+
+		var stillPending []pendingItem
 		progress := false
 
-		for _, pv := range pending {
-			for len(pv.remaining) > 0 {
-				sql := pv.remaining[0]
-				ddlErr, fatalErr := executeDDL(target, sql)
+		for _, item := range pending {
+			for len(item.remaining) > 0 {
+				sql := item.remaining[0]
+				ddlErr, fatalErr := r.executeDDL(sql)
 				if fatalErr != nil {
 					return fatalErr
 				}
 				if ddlErr != nil {
-					lastErr[pv.change.Name] = ddlErr
-					lastSQL[pv.change.Name] = sql
+					lastErr[item.key] = ddlErr
+					lastSQL[item.key] = sql
 					break
 				}
-				pv.remaining = pv.remaining[1:]
+				item.remaining = item.remaining[1:]
 				progress = true
 			}
 
-			if len(pv.remaining) > 0 {
-				stillPending = append(stillPending, pv)
+			if len(item.remaining) > 0 {
+				stillPending = append(stillPending, item)
 			} else {
-				result.Applied = append(result.Applied, pv.change)
+				r.recordApplied(item.change)
+			}
+		}
+
+		if !progress && allowProcedureStubs && !stubsAttempted {
+			stubsAttempted = true
+			stubProgress := false
+			// Pre-register parameter signatures via empty stubs for still-pending
+			// procedures so circular calls and signature transitions compile on
+			// the next pass, where their full bodies are immediately applied.
+			for _, item := range stillPending {
+				if item.change.Kind != diff.KindProcedureCreateOrAlter || item.change.Procedure == nil {
+					continue
+				}
+				stubSQL := ddl.ProcedureStubDDL(item.change.Procedure)
+				ddlErr, fatalErr := r.executeDDL(stubSQL)
+				if fatalErr != nil {
+					return fatalErr
+				}
+				if ddlErr == nil {
+					stubProgress = true
+				}
+			}
+			if stubProgress {
+				pending = stillPending
+				continue
 			}
 		}
 
 		if !progress {
-			for _, pv := range stillPending {
-				result.Errors = append(result.Errors, AppliedError{
-					Change: pv.change, SQL: lastSQL[pv.change.Name], Err: lastErr[pv.change.Name],
-				})
+			for _, item := range stillPending {
+				r.recordError(item.change, lastSQL[item.key], lastErr[item.key])
 			}
 			break
 		}

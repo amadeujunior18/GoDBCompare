@@ -1,9 +1,10 @@
-// Package schema holds an in-memory model of a Firebird database's schema
+// Package schema holds an in-memory model of a Firebird 2.5 database's schema
 // (tables, columns, domains, generators, indexes, constraints, triggers,
-// procedures and views) and the reader that populates it from RDB$* system
-// tables. This model is what pkg/diff compares between a master and a
-// target database.
+// procedures, views, grants, UDFs, exceptions and roles) and the batch catalog
+// reader that populates it from RDB$* system tables.
 package schema
+
+import "fmt"
 
 // Schema is the full set of schema objects read from one database.
 type Schema struct {
@@ -15,7 +16,28 @@ type Schema struct {
 	Triggers    map[string]*Trigger
 	Procedures  map[string]*Procedure
 	Views       map[string]*View
-	Grants      map[string]*Grant // keyed by "PRIVILEGE|OBJECT_NAME|USER_OR_ROLE"
+	Grants      map[string]*Grant // keyed by Grant.Key()
+	UDFs        map[string]*UDF
+	Exceptions  map[string]*Exception
+	Roles       map[string]*Role
+}
+
+// NewSchema allocates an empty Schema with all maps initialized.
+func NewSchema() *Schema {
+	return &Schema{
+		Tables:      map[string]*Table{},
+		Domains:     map[string]*Domain{},
+		Generators:  map[string]*Generator{},
+		Indexes:     map[string]*Index{},
+		Constraints: map[string]*Constraint{},
+		Triggers:    map[string]*Trigger{},
+		Procedures:  map[string]*Procedure{},
+		Views:       map[string]*View{},
+		Grants:      map[string]*Grant{},
+		UDFs:        map[string]*UDF{},
+		Exceptions:  map[string]*Exception{},
+		Roles:       map[string]*Role{},
+	}
 }
 
 // Table is a user table (RDB$RELATIONS, excluding views and system tables).
@@ -27,10 +49,7 @@ type Table struct {
 	// faithful CREATE TABLE for a brand-new table.
 	ColumnOrder []string
 	// IsEmpty reports whether the table currently has zero rows (checked via
-	// a cheap "does any row exist" query, not a full COUNT(*)). pkg/diff
-	// uses this on the target's table to decide whether an otherwise-unsafe
-	// column type change can be applied automatically: with zero existing
-	// rows there is no data that could be lost or become inconsistent.
+	// a cheap "does any row exist" query, not a full COUNT(*)).
 	IsEmpty bool
 }
 
@@ -49,40 +68,69 @@ type Column struct {
 	ComputedSource string // non-empty => computed column ("COMPUTED BY (...)")
 
 	// DomainName is the underlying RDB$FIELDS entry backing this column.
-	// DomainIsSystem is true when it's an implicit per-column domain
-	// (RDB$SYSTEM_FLAG=1, auto-named, not a reusable user domain).
+	// DomainIsSystem is true when it's an implicit per-column domain.
 	DomainName     string
 	DomainIsSystem bool
 
-	FieldType   int16 // RDB$FIELD_TYPE
-	SubType     int16 // RDB$FIELD_SUB_TYPE
-	Length      int16 // RDB$FIELD_LENGTH
-	Precision   int16 // RDB$FIELD_PRECISION
-	Scale       int16 // RDB$FIELD_SCALE
-	CharLength  int16 // RDB$CHARACTER_LENGTH
-	CharSetID   int16 // RDB$CHARACTER_SET_ID
-	CollationID int16 // RDB$COLLATION_ID
+	FieldType     int16  // RDB$FIELD_TYPE
+	SubType       int16  // RDB$FIELD_SUB_TYPE
+	Length        int16  // RDB$FIELD_LENGTH
+	Precision     int16  // RDB$FIELD_PRECISION
+	Scale         int16  // RDB$FIELD_SCALE
+	CharLength    int16  // RDB$CHARACTER_LENGTH
+	CharSetID     int16  // RDB$CHARACTER_SET_ID
+	CollationID   int16  // effective RDB$COLLATION_ID
+	CollationName string // resolved RDB$COLLATION_NAME when CollationID > 0
+
+	// HasNulls may be set on target columns to indicate at least one row
+	// currently contains NULL, preventing unsafe RDB$NULL_FLAG=1 updates.
+	HasNulls bool
 }
 
-// Grant represents a privileged grant on a database object (RDB$USER_PRIVILEGES).
+// Firebird RDB$USER_PRIVILEGES object and principal type codes.
+const (
+	ObjTypeRelation  int16 = 0
+	ObjTypeView      int16 = 1
+	ObjTypeTrigger   int16 = 2
+	ObjTypeProcedure int16 = 5
+	ObjTypeUser      int16 = 8
+	ObjTypeRole      int16 = 13
+)
+
+// Grant represents a privilege entry in RDB$USER_PRIVILEGES.
 type Grant struct {
-	Privilege  string // "SELECT", "INSERT", "UPDATE", "DELETE", "EXECUTE"
-	ObjectName string
-	UserOrRole string
+	Privilege       string // "SELECT", "INSERT", "UPDATE", "DELETE", "EXECUTE", "REFERENCES", "MEMBER OF"
+	ObjectName      string
+	ObjectType      int16
+	UserOrRole      string
+	UserType        int16
+	FieldName       string
+	WithGrantOption bool
+}
+
+// Key builds a canonical map key uniquely identifying a grant rule.
+func (g *Grant) Key() string {
+	opt := "0"
+	if g.WithGrantOption {
+		opt = "1"
+	}
+	return fmt.Sprintf("%s|%d|%s|%s|%d|%s|%s",
+		g.Privilege, g.ObjectType, g.ObjectName, g.FieldName, g.UserType, g.UserOrRole, opt)
 }
 
 // Domain is a user-defined domain (RDB$FIELDS entry not starting with "RDB$").
 type Domain struct {
 	Name string
 
-	FieldType   int16
-	SubType     int16
-	Length      int16
-	Precision   int16
-	Scale       int16
-	CharLength  int16
-	CharSetID   int16
-	CollationID int16
+	FieldType     int16
+	SubType       int16
+	Length        int16
+	Precision     int16
+	Scale         int16
+	CharLength    int16
+	CharSetID     int16
+	CollationID   int16
+	CollationName string
 
 	NotNull          bool
 	DefaultSource    string
@@ -90,17 +138,12 @@ type Domain struct {
 	ComputedSource   string
 }
 
-// Generator is a sequence (RDB$GENERATORS). Only its existence is tracked —
-// per policy this tool never alters the value of an existing generator, so
-// the current value is not read.
+// Generator is a sequence (RDB$GENERATORS). Only its existence is tracked.
 type Generator struct {
 	Name string
 }
 
-// Index is a plain index (RDB$INDICES), excluding indexes that back a
-// PRIMARY KEY/UNIQUE/FOREIGN KEY constraint — those are implicitly created
-// when the constraint itself is created, and are modeled as part of
-// Constraint instead.
+// Index is a plain index (RDB$INDICES), excluding constraint-backing indexes.
 type Index struct {
 	Name       string
 	TableName  string
@@ -110,8 +153,7 @@ type Index struct {
 	Expression string   // non-empty => expression index ("COMPUTED BY (...)")
 }
 
-// Constraint is a PRIMARY KEY, UNIQUE, FOREIGN KEY or CHECK constraint
-// (RDB$RELATION_CONSTRAINTS). Type holds the raw RDB$CONSTRAINT_TYPE text.
+// Constraint is a PRIMARY KEY, UNIQUE, FOREIGN KEY or CHECK constraint.
 type Constraint struct {
 	Name      string
 	TableName string
@@ -124,33 +166,21 @@ type Constraint struct {
 	UpdateRule   string
 	DeleteRule   string
 
-	// CHECK only: the enforcing system trigger's source, which for a plain
-	// CHECK constraint is verbatim "CHECK (<expression>)".
+	// CHECK only: the enforcing system trigger's source ("CHECK (<expr>)").
 	CheckSource string
 }
 
-// Trigger is a table-bound trigger (RDB$TRIGGERS; database-level triggers,
-// which have a null RDB$RELATION_NAME, are out of scope).
+// Trigger is a table-bound or database-level trigger (RDB$TRIGGERS).
 type Trigger struct {
-	Name      string
-	TableName string
-	Active    bool
-	Sequence  int16
-	RawType   int16 // raw RDB$TRIGGER_TYPE, kept for diffing/debugging
-
-	// Phase/Event are only populated when RawType decodes to a single event
-	// (the classic 1..6 encoding: BEFORE/AFTER x INSERT/UPDATE/DELETE).
-	Phase string // "BEFORE" | "AFTER" | "" if MultiEvent
-	Event string // "INSERT" | "UPDATE" | "DELETE" | "" if MultiEvent
-
-	// MultiEvent is true when the trigger fires on more than one event
-	// (e.g. "BEFORE INSERT OR UPDATE"). Firebird packs this case using a
-	// separate bit-scheme this tool does not decode — see decodeTriggerType
-	// in triggers.go for why guessing here is deliberately avoided. Callers
-	// must treat MultiEvent triggers as unsupported for DDL generation.
+	Name       string
+	TableName  string
+	Active     bool
+	Sequence   int16
+	RawType    int16
+	Phase      string
+	Event      string
 	MultiEvent bool
-
-	Source string // body text (RDB$TRIGGER_SOURCE), starting at "AS"
+	Source     string // body text (RDB$TRIGGER_SOURCE), starting at "AS"
 }
 
 // Procedure is a stored procedure (RDB$PROCEDURES + RDB$PROCEDURE_PARAMETERS).
@@ -176,25 +206,48 @@ type Parameter struct {
 
 // View is a view (RDB$RELATIONS where RDB$VIEW_BLR is not null).
 type View struct {
-	Name    string
-	Columns []string // ordered by RDB$FIELD_POSITION
-	Source  string   // body text (RDB$VIEW_SOURCE), the "SELECT ..." after AS
-
-	// ColumnDetail carries, per Columns entry, where that view column comes
-	// from in the view's own FROM clause — used to qualify the projection
-	// when rewriting a bare "SELECT *" (see RewrittenSource). May be nil
-	// (hand-built fixtures); RewrittenSource then falls back to unqualified
-	// column names.
+	Name         string
+	Columns      []string // ordered by RDB$FIELD_POSITION
+	Source       string   // body text (RDB$VIEW_SOURCE), the "SELECT ..." after AS
 	ColumnDetail []ViewColumn
 }
 
-// ViewColumn describes one view column's origin: BaseField is the column
-// name in the underlying relation (RDB$BASE_FIELD) and Context is the
-// FROM-clause context it resolves through (RDB$VIEW_CONTEXT joined to
-// RDB$VIEW_RELATIONS.RDB$CONTEXT_NAME — the table name or alias as written
-// in the view's FROM clause).
+// ViewColumn describes one view column's origin in the view's FROM clause.
 type ViewColumn struct {
 	Name      string
 	BaseField string
 	Context   string
+}
+
+// UDF is an external function declared in RDB$FUNCTIONS.
+type UDF struct {
+	Name           string
+	ModuleName     string
+	EntryPoint     string
+	ReturnArgument int16 // 0 => separate return value at arg pos 0; >0 => RETURNS PARAMETER N
+	Arguments      []UDFArgument
+}
+
+// UDFArgument is one argument (or return value at Position == 0) of a UDF.
+type UDFArgument struct {
+	Position   int16
+	Mechanism  int16 // 0=BY VALUE, 1=BY REFERENCE, -1=BY REFERENCE FREE_IT, 2/-2=BY DESCRIPTOR
+	FieldType  int16
+	SubType    int16
+	Length     int16
+	Precision  int16
+	Scale      int16
+	CharLength int16
+	CharSetID  int16
+}
+
+// Exception is a user-defined PSQL exception (RDB$EXCEPTIONS).
+type Exception struct {
+	Name    string
+	Message string
+}
+
+// Role is a user-defined SQL role (RDB$ROLES).
+type Role struct {
+	Name string
 }

@@ -1,34 +1,12 @@
 package fbclient
 
-/*
-#include <ibase.h>
-#include <stdlib.h>
-#include <time.h>
-
-static void godb_decode_timestamp(const ISC_TIMESTAMP *ts, int *y, int *mo, int *d, int *h, int *mi, int *s) {
-	struct tm t;
-	isc_decode_timestamp((ISC_TIMESTAMP*)ts, &t);
-	*y = t.tm_year + 1900; *mo = t.tm_mon + 1; *d = t.tm_mday;
-	*h = t.tm_hour; *mi = t.tm_min; *s = t.tm_sec;
-}
-
-static void godb_decode_sql_date(const ISC_DATE *d0, int *y, int *mo, int *d) {
-	struct tm t;
-	isc_decode_sql_date((ISC_DATE*)d0, &t);
-	*y = t.tm_year + 1900; *mo = t.tm_mon + 1; *d = t.tm_mday;
-}
-
-static void godb_decode_sql_time(const ISC_TIME *tm0, int *h, int *mi, int *s) {
-	struct tm t;
-	isc_decode_sql_time((ISC_TIME*)tm0, &t);
-	*h = t.tm_hour; *mi = t.tm_min; *s = t.tm_sec;
-}
-*/
-import "C"
-
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
 )
@@ -37,13 +15,15 @@ import (
 // Pass it to Connection.OpenBlobText to fetch the actual blob content.
 type BlobID [8]byte
 
-// Rows iterates the result of a metadata SELECT (internal/fbclient.Query).
-// This is a minimal, hand-rolled row iterator scoped to the fixed set of
-// RDB$* queries this tool needs — not a database/sql driver.
+// mjdEpochUnix is the Unix timestamp of the Modified Julian Date epoch
+// (1858-11-17 00:00:00 UTC) used by Firebird's ISC_DATE representation.
+var mjdEpochUnix = time.Date(1858, time.November, 17, 0, 0, 0, 0, time.UTC).Unix()
+
+// Rows iterates the result of a SELECT query (Tx.Query).
 type Rows struct {
 	tx     *Tx
-	stmt   C.isc_stmt_handle
-	xsqlda *C.XSQLDA
+	stmt   uint32
+	area   *sqldaArea
 	values []any
 	err    error
 	closed bool
@@ -51,46 +31,96 @@ type Rows struct {
 
 // Query runs a SELECT with no bound parameters and returns an iterator.
 func (t *Tx) Query(sql string) (*Rows, error) {
-	var status isc_status_array
-	var stmt C.isc_stmt_handle
+	if len(sql) > math.MaxUint16 {
+		return nil, fmt.Errorf("fbclient: SQL query length (%d bytes) exceeds Firebird 2.5 DSQL 65535-byte limit", len(sql))
+	}
 
-	C.isc_dsql_alloc_statement2(&status[0], &t.conn.handle, &stmt)
-	if err := status.toError(); err != nil {
+	lib := t.conn.lib
+	var status iscStatusArray
+	var stmt uint32
+
+	_, _, _ = syscall.SyscallN(
+		lib.iscDSQLAllocStatement2.Addr(),
+		status.ptr(),
+		uintptr(unsafe.Pointer(&t.conn.handle)),
+		uintptr(unsafe.Pointer(&stmt)),
+	)
+	runtime.KeepAlive(&status)
+	runtime.KeepAlive(t)
+	if err := status.toError(lib); err != nil {
 		return nil, err
 	}
 
-	cSQL := C.CString(sql)
-	defer C.free(unsafe.Pointer(cSQL))
+	dropStmt := func() {
+		var dropStatus iscStatusArray
+		_, _, _ = syscall.SyscallN(
+			lib.iscDSQLFreeStatement.Addr(),
+			dropStatus.ptr(),
+			uintptr(unsafe.Pointer(&stmt)),
+			dsqlDrop,
+		)
+		runtime.KeepAlive(&dropStatus)
+	}
 
-	xsqlda := allocXSQLDA(1)
+	cSQL := cString(sql)
+	area := allocXSQLDA(1)
 
-	C.isc_dsql_prepare(&status[0], &t.handle, &stmt, C.ushort(len(sql)), cSQL, 3, xsqlda)
-	if err := status.toError(); err != nil {
-		C.free(unsafe.Pointer(xsqlda))
+	_, _, _ = syscall.SyscallN(
+		lib.iscDSQLPrepare.Addr(),
+		status.ptr(),
+		uintptr(unsafe.Pointer(&t.handle)),
+		uintptr(unsafe.Pointer(&stmt)),
+		uintptr(uint16(len(sql))),
+		uintptr(unsafe.Pointer(&cSQL[0])),
+		sqlDialect3,
+		area.ptr(),
+	)
+	runtime.KeepAlive(cSQL)
+	runtime.KeepAlive(area)
+	runtime.KeepAlive(&status)
+	runtime.KeepAlive(t)
+	if err := status.toError(lib); err != nil {
+		dropStmt()
 		return nil, err
 	}
 
-	if xsqlda.sqld > xsqlda.sqln {
-		n := xsqlda.sqld
-		C.free(unsafe.Pointer(xsqlda))
-		xsqlda = allocXSQLDA(int(n))
-		C.isc_dsql_describe(&status[0], &stmt, 1, xsqlda)
-		if err := status.toError(); err != nil {
-			C.free(unsafe.Pointer(xsqlda))
+	hdr := area.header()
+	if hdr.sqld > hdr.sqln {
+		area = allocXSQLDA(int(hdr.sqld))
+		_, _, _ = syscall.SyscallN(
+			lib.iscDSQLDescribe.Addr(),
+			status.ptr(),
+			uintptr(unsafe.Pointer(&stmt)),
+			sqldaVersion1,
+			area.ptr(),
+		)
+		runtime.KeepAlive(area)
+		runtime.KeepAlive(&status)
+		if err := status.toError(lib); err != nil {
+			dropStmt()
 			return nil, err
 		}
 	}
 
-	prepareOutputBuffers(xsqlda)
+	area.prepareOutputBuffers()
 
-	C.isc_dsql_execute(&status[0], &t.handle, &stmt, 3, nil)
-	if err := status.toError(); err != nil {
-		freeOutputBuffers(xsqlda)
-		C.free(unsafe.Pointer(xsqlda))
+	_, _, _ = syscall.SyscallN(
+		lib.iscDSQLExecute.Addr(),
+		status.ptr(),
+		uintptr(unsafe.Pointer(&t.handle)),
+		uintptr(unsafe.Pointer(&stmt)),
+		sqldaVersion1,
+		0,
+	)
+	runtime.KeepAlive(area)
+	runtime.KeepAlive(&status)
+	runtime.KeepAlive(t)
+	if err := status.toError(lib); err != nil {
+		dropStmt()
 		return nil, err
 	}
 
-	return &Rows{tx: t, stmt: stmt, xsqlda: xsqlda}, nil
+	return &Rows{tx: t, stmt: stmt, area: area}, nil
 }
 
 // Next advances to the next row (isc_dsql_fetch), returning false at the
@@ -99,16 +129,25 @@ func (r *Rows) Next() bool {
 	if r.closed {
 		return false
 	}
-	var status isc_status_array
-	ret := C.isc_dsql_fetch(&status[0], &r.stmt, 3, r.xsqlda)
-	if ret == 100 { // no more rows — not an error
+	var status iscStatusArray
+	ret, _, _ := syscall.SyscallN(
+		r.tx.conn.lib.iscDSQLFetch.Addr(),
+		status.ptr(),
+		uintptr(unsafe.Pointer(&r.stmt)),
+		sqldaVersion1,
+		r.area.ptr(),
+	)
+	runtime.KeepAlive(r.area)
+	runtime.KeepAlive(&status)
+	runtime.KeepAlive(r)
+	if int(ret) == 100 {
 		return false
 	}
-	if err := status.toError(); err != nil {
+	if err := status.toError(r.tx.conn.lib); err != nil {
 		r.err = err
 		return false
 	}
-	r.values = decodeRow(r.xsqlda)
+	r.values = decodeRow(r.area)
 	return true
 }
 
@@ -137,63 +176,84 @@ func (r *Rows) Close() error {
 		return nil
 	}
 	r.closed = true
-	freeOutputBuffers(r.xsqlda)
-	C.free(unsafe.Pointer(r.xsqlda))
+	r.area = nil
 
-	var status isc_status_array
-	C.isc_dsql_free_statement(&status[0], &r.stmt, C.ushort(C.DSQL_drop))
-	return status.toError()
+	var status iscStatusArray
+	_, _, _ = syscall.SyscallN(
+		r.tx.conn.lib.iscDSQLFreeStatement.Addr(),
+		status.ptr(),
+		uintptr(unsafe.Pointer(&r.stmt)),
+		dsqlDrop,
+	)
+	runtime.KeepAlive(&status)
+	runtime.KeepAlive(r)
+	return status.toError(r.tx.conn.lib)
 }
 
-func decodeRow(xsqlda *C.XSQLDA) []any {
-	n := int(xsqlda.sqld)
+func decodeRow(area *sqldaArea) []any {
+	n := int(area.header().sqld)
+	vars := area.vars()
 	values := make([]any, n)
 	for i := 0; i < n; i++ {
-		v := xsqlvarAt(xsqlda, i)
-		if v.sqlind != nil && *v.sqlind == -1 {
+		if area.colInds[i] == -1 {
 			values[i] = nil
 			continue
 		}
-		values[i] = decodeValue(v)
+		values[i] = decodeValue(&vars[i], area.colBufs[i])
 	}
 	return values
 }
 
-func decodeValue(v *C.XSQLVAR) any {
+func decodeValue(v *xsqlvar, buf []byte) any {
 	switch sqlTypeBase(v.sqltype) {
 	case sqlText:
-		b := C.GoBytes(unsafe.Pointer(v.sqldata), C.int(v.sqllen))
-		return strings.TrimRight(string(b), " ")
+		return strings.TrimRight(string(buf[:int(v.sqllen)]), " ")
 	case sqlVarying:
-		length := *(*int16)(unsafe.Pointer(v.sqldata))
-		data := unsafe.Add(unsafe.Pointer(v.sqldata), 2)
-		return string(C.GoBytes(data, C.int(length)))
+		length := int(binary.LittleEndian.Uint16(buf[:2]))
+		if length > len(buf)-2 {
+			length = len(buf) - 2
+		}
+		return string(buf[2 : 2+length])
 	case sqlShort:
-		raw := int64(*(*int16)(unsafe.Pointer(v.sqldata)))
+		raw := int64(int16(binary.LittleEndian.Uint16(buf[:2])))
 		return applyScale(raw, int(v.sqlscale))
 	case sqlLong:
-		raw := int64(*(*int32)(unsafe.Pointer(v.sqldata)))
+		raw := int64(int32(binary.LittleEndian.Uint32(buf[:4])))
 		return applyScale(raw, int(v.sqlscale))
 	case sqlInt64:
-		raw := *(*int64)(unsafe.Pointer(v.sqldata))
+		raw := int64(binary.LittleEndian.Uint64(buf[:8]))
 		return applyScale(raw, int(v.sqlscale))
 	case sqlFloat:
-		return float64(*(*float32)(unsafe.Pointer(v.sqldata)))
+		return float64(math.Float32frombits(binary.LittleEndian.Uint32(buf[:4])))
 	case sqlDouble, sqlDFloat:
-		return *(*float64)(unsafe.Pointer(v.sqldata))
+		return math.Float64frombits(binary.LittleEndian.Uint64(buf[:8]))
 	case sqlTimestamp:
-		return decodeTimestamp(v.sqldata)
+		days := int32(binary.LittleEndian.Uint32(buf[:4]))
+		ticks := binary.LittleEndian.Uint32(buf[4:8])
+		return decodeDateTime(days, ticks)
 	case sqlTypeDate:
-		return decodeSQLDate(v.sqldata)
+		days := int32(binary.LittleEndian.Uint32(buf[:4]))
+		return decodeDateTime(days, 0)
 	case sqlTypeTime:
-		return decodeSQLTime(v.sqldata)
+		ticks := binary.LittleEndian.Uint32(buf[:4])
+		sec := int(ticks / 10000)
+		nsec := int((ticks % 10000) * 100_000)
+		return time.Date(0, 1, 1, sec/3600, (sec%3600)/60, sec%60, nsec, time.UTC)
 	case sqlBlob, sqlArray:
 		var id BlobID
-		copy(id[:], C.GoBytes(unsafe.Pointer(v.sqldata), 8))
+		copy(id[:], buf[:8])
 		return id
 	default:
 		return nil
 	}
+}
+
+// decodeDateTime converts Firebird's Modified Julian Date (days since
+// 1858-11-17) and 100-microsecond ticks into a UTC time.Time in pure Go.
+func decodeDateTime(days int32, ticks uint32) time.Time {
+	sec := mjdEpochUnix + int64(days)*86400 + int64(ticks/10000)
+	nsec := int64(ticks%10000) * 100_000
+	return time.Unix(sec, nsec).UTC()
 }
 
 // applyScale reconstructs a NUMERIC/DECIMAL value stored as a scaled
@@ -210,24 +270,6 @@ func applyScale(raw int64, scale int) any {
 		f /= 10
 	}
 	return f
-}
-
-func decodeTimestamp(sqldata *C.ISC_SCHAR) time.Time {
-	var y, mo, d, h, mi, s C.int
-	C.godb_decode_timestamp((*C.ISC_TIMESTAMP)(unsafe.Pointer(sqldata)), &y, &mo, &d, &h, &mi, &s)
-	return time.Date(int(y), time.Month(mo), int(d), int(h), int(mi), int(s), 0, time.UTC)
-}
-
-func decodeSQLDate(sqldata *C.ISC_SCHAR) time.Time {
-	var y, mo, d C.int
-	C.godb_decode_sql_date((*C.ISC_DATE)(unsafe.Pointer(sqldata)), &y, &mo, &d)
-	return time.Date(int(y), time.Month(mo), int(d), 0, 0, 0, 0, time.UTC)
-}
-
-func decodeSQLTime(sqldata *C.ISC_SCHAR) time.Time {
-	var h, mi, s C.int
-	C.godb_decode_sql_time((*C.ISC_TIME)(unsafe.Pointer(sqldata)), &h, &mi, &s)
-	return time.Date(0, 1, 1, int(h), int(mi), int(s), 0, time.UTC)
 }
 
 func assignValue(dest any, value any) error {

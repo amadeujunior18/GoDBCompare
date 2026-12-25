@@ -1,44 +1,93 @@
 package fbclient
 
-/*
-#include <ibase.h>
-#include <stdlib.h>
-#include <string.h>
-
-static XSQLDA* godb_alloc_xsqlda(short n) {
-	XSQLDA *xsqlda = (XSQLDA*) malloc(XSQLDA_LENGTH(n));
-	memset(xsqlda, 0, XSQLDA_LENGTH(n));
-	xsqlda->version = SQLDA_VERSION1;
-	xsqlda->sqln = n;
-	return xsqlda;
-}
-
-static XSQLVAR* godb_xsqlvar(XSQLDA *xsqlda, int i) {
-	return &xsqlda->sqlvar[i];
-}
-*/
-import "C"
-
 import "unsafe"
 
-// allocXSQLDA allocates a C-heap XSQLDA sized for n columns (XSQLDA_LENGTH(n)).
-// Caller must free it with C.free.
-func allocXSQLDA(n int) *C.XSQLDA {
-	return C.godb_alloc_xsqlda(C.short(n))
+const (
+	sqldaVersion1 = 1
+	dsqlDrop      = 2
+)
+
+// xsqlvar mirrors Firebird's C XSQLVAR struct layout on Windows (32/64-bit).
+type xsqlvar struct {
+	sqltype         int16
+	sqlscale        int16
+	sqlsubtype      int16
+	sqllen          int16
+	sqldata         *byte
+	sqlind          *int16
+	sqlnameLength   int16
+	sqlname         [32]byte
+	relnameLength   int16
+	relname         [32]byte
+	ownnameLength   int16
+	ownname         [32]byte
+	aliasnameLength int16
+	aliasname       [32]byte
 }
 
-func xsqlvarAt(xsqlda *C.XSQLDA, i int) *C.XSQLVAR {
-	return C.godb_xsqlvar(xsqlda, C.int(i))
+// xsqlda1 mirrors Firebird's C XSQLDA struct with 1 XSQLVAR slot.
+type xsqlda1 struct {
+	version int16
+	sqldaid [8]byte
+	sqldabc int32
+	sqln    int16
+	sqld    int16
+	sqlvar  [1]xsqlvar
+}
+
+// sqldaArea owns the 8-byte-aligned backing memory for an XSQLDA and all of
+// its per-column sqldata/sqlind buffers, keeping them strongly reachable by
+// the Go GC for the lifetime of a Rows cursor without manual C heap management.
+type sqldaArea struct {
+	backing []uint64
+	colBufs [][]byte
+	colInds []int16
+	capCols int
+}
+
+func xsqldaLength(n int) uintptr {
+	if n < 1 {
+		n = 1
+	}
+	return unsafe.Sizeof(xsqlda1{}) + uintptr(n-1)*unsafe.Sizeof(xsqlvar{})
+}
+
+func allocXSQLDA(n int) *sqldaArea {
+	if n < 1 {
+		n = 1
+	}
+	words := (xsqldaLength(n) + 7) / 8
+	area := &sqldaArea{
+		backing: make([]uint64, words),
+		capCols: n,
+	}
+	hdr := area.header()
+	hdr.version = sqldaVersion1
+	hdr.sqln = int16(n)
+	return area
+}
+
+func (a *sqldaArea) ptr() uintptr {
+	return uintptr(unsafe.Pointer(&a.backing[0]))
+}
+
+func (a *sqldaArea) header() *xsqlda1 {
+	return (*xsqlda1)(unsafe.Pointer(&a.backing[0]))
+}
+
+func (a *sqldaArea) vars() []xsqlvar {
+	hdr := a.header()
+	return unsafe.Slice(&hdr.sqlvar[0], a.capCols)
 }
 
 // sqlTypeBase strips the "nullable" flag (odd bit) from a Firebird sqltype.
-func sqlTypeBase(sqltype C.ISC_SHORT) int {
+func sqlTypeBase(sqltype int16) int {
 	return int(sqltype) &^ 1
 }
 
 // bufferSizeFor returns the byte size to allocate for sqldata given a
 // column's base type and sqllen, per the Firebird wire/type layout.
-func bufferSizeFor(base int, sqllen C.ISC_SHORT) int {
+func bufferSizeFor(base int, sqllen int16) int {
 	switch base {
 	case sqlText:
 		return int(sqllen)
@@ -63,35 +112,27 @@ func bufferSizeFor(base int, sqllen C.ISC_SHORT) int {
 	case sqlBlob, sqlArray:
 		return 8 // ISC_QUAD
 	default:
-		return int(sqllen)
+		if sqllen > 0 {
+			return int(sqllen)
+		}
+		return 8
 	}
 }
 
-// prepareOutputBuffers allocates sqldata (and sqlind, always) for every
-// XSQLVAR in a described XSQLDA, ready to receive isc_dsql_fetch output.
-func prepareOutputBuffers(xsqlda *C.XSQLDA) {
-	n := int(xsqlda.sqld)
+func (a *sqldaArea) prepareOutputBuffers() {
+	n := int(a.header().sqld)
+	a.colBufs = make([][]byte, n)
+	a.colInds = make([]int16, n)
+	vars := a.vars()
 	for i := 0; i < n; i++ {
-		v := xsqlvarAt(xsqlda, i)
-		base := sqlTypeBase(v.sqltype)
-		size := bufferSizeFor(base, v.sqllen)
-		v.sqldata = (*C.ISC_SCHAR)(C.malloc(C.size_t(size)))
-		v.sqlind = (*C.ISC_SHORT)(C.malloc(C.size_t(unsafe.Sizeof(C.ISC_SHORT(0)))))
-	}
-}
-
-func freeOutputBuffers(xsqlda *C.XSQLDA) {
-	n := int(xsqlda.sqld)
-	for i := 0; i < n; i++ {
-		v := xsqlvarAt(xsqlda, i)
-		if v.sqldata != nil {
-			C.free(unsafe.Pointer(v.sqldata))
-			v.sqldata = nil
+		size := bufferSizeFor(sqlTypeBase(vars[i].sqltype), vars[i].sqllen)
+		if size < 1 {
+			size = 1
 		}
-		if v.sqlind != nil {
-			C.free(unsafe.Pointer(v.sqlind))
-			v.sqlind = nil
-		}
+		buf := make([]byte, size)
+		a.colBufs[i] = buf
+		vars[i].sqldata = &buf[0]
+		vars[i].sqlind = &a.colInds[i]
 	}
 }
 

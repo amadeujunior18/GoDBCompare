@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"time"
@@ -9,29 +10,21 @@ import (
 	"godbcompare/pkg/schema"
 )
 
-// RowCountDrop records a table whose row count went down between the
-// before and after snapshots taken around Apply — a safety-net signal that
-// something unexpected happened, since this tool never issues DROP or
-// DELETE statements.
+// RowCountDrop records a table whose row count went down between the before
+// and after snapshots taken around Apply.
 type RowCountDrop struct {
 	TableName string
 	Before    int64
 	After     int64
 }
 
-// countAllTables returns a row count per user table on conn, via
-// SELECT COUNT(*) — a full table scan per table, deliberately: this is only
-// used for the opt-in before/after data-loss safety check (see
-// Apply's verifyRowCounts parameter), not on any hot path.
-//
-// Retries the whole pass on a transient lock conflict (see executeDDL's
-// comment in orchestrator.go for why that can happen) — cheap enough here
-// since this only runs twice per Apply, and simpler than retrying each
-// individual query.
-func countAllTables(conn *fbclient.Connection) (map[string]int64, error) {
+func countAllTables(ctx context.Context, conn *fbclient.Connection) (map[string]int64, error) {
 	var lastErr error
 	for attempt := 1; attempt <= lockConflictRetries; attempt++ {
-		counts, err := countAllTablesOnce(conn)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		counts, err := countAllTablesOnce(ctx, conn)
 		if err == nil {
 			return counts, nil
 		}
@@ -46,19 +39,23 @@ func countAllTables(conn *fbclient.Connection) (map[string]int64, error) {
 	return nil, lastErr
 }
 
-func countAllTablesOnce(conn *fbclient.Connection) (map[string]int64, error) {
+func countAllTablesOnce(ctx context.Context, conn *fbclient.Connection) (map[string]int64, error) {
 	names, err := schema.ListTableNames(conn)
 	if err != nil {
 		return nil, err
 	}
 
-	tx, err := conn.Begin()
+	tx, err := conn.BeginRead()
 	if err != nil {
 		return nil, err
 	}
 
 	counts := make(map[string]int64, len(names))
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			_ = tx.Rollback()
+			return nil, err
+		}
 		n, err := countRows(tx, name)
 		if err != nil {
 			_ = tx.Rollback()
@@ -67,7 +64,11 @@ func countAllTablesOnce(conn *fbclient.Connection) (map[string]int64, error) {
 		counts[name] = n
 	}
 
-	return counts, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	return counts, nil
 }
 
 func countRows(tx *fbclient.Tx, tableName string) (int64, error) {
@@ -87,15 +88,10 @@ func countRows(tx *fbclient.Tx, tableName string) (int64, error) {
 	return n, rows.Err()
 }
 
-// diffRowCounts compares a before/after row-count snapshot and returns only
-// the tables whose count went down. A table missing from after (which
-// should never happen, since this tool never drops tables) counts as having
-// dropped to zero. A table present only in after (newly created during this
-// run) is not a drop and is ignored.
 func diffRowCounts(before, after map[string]int64) []RowCountDrop {
 	var drops []RowCountDrop
 	for name, b := range before {
-		a := after[name] // 0 if missing entirely
+		a := after[name]
 		if a < b {
 			drops = append(drops, RowCountDrop{TableName: name, Before: b, After: a})
 		}

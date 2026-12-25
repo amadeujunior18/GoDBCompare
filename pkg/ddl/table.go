@@ -6,10 +6,8 @@ import (
 	"godbcompare/pkg/schema"
 )
 
-// tableDDL renders CREATE TABLE for a brand-new table. Constraints and
-// indexes are never inlined here — they are emitted as separate later
-// changes (see pkg/diff dependency ordering), so this handles column
-// definitions only.
+// tableDDL renders CREATE TABLE for a brand-new table (columns only; indexes
+// and constraints are emitted as separate dependency-ordered changes).
 func tableDDL(t *schema.Table) string {
 	var b strings.Builder
 	b.WriteString("CREATE TABLE " + quoteIdent(t.Name) + " (\n")
@@ -24,16 +22,25 @@ func tableDDL(t *schema.Table) string {
 	return b.String()
 }
 
+func tableDropDDL(tableName string) string {
+	return "DROP TABLE " + quoteIdent(tableName) + ";"
+}
+
 // columnAddDDL renders ALTER TABLE ADD for a new column on an existing table.
 func columnAddDDL(tableName string, c *schema.Column) string {
 	return "ALTER TABLE " + quoteIdent(tableName) + " ADD " + columnDefinition(c) + ";"
 }
 
-// columnAlterDDL renders a type widening for an existing column (the only
-// kind of column alter pkg/diff ever emits — see rules.go isSafeWiden).
+// columnAlterDDL renders a physical datatype widening for an existing column.
 func columnAlterDDL(tableName string, c *schema.Column) string {
 	return "ALTER TABLE " + quoteIdent(tableName) + " ALTER COLUMN " + quoteIdent(c.Name) +
 		" TYPE " + renderType(columnTypeParams(c)) + ";"
+}
+
+// columnComputedAlterDDL renders ALTER TABLE ... ALTER COLUMN ... COMPUTED BY (...).
+func columnComputedAlterDDL(tableName string, c *schema.Column) string {
+	return "ALTER TABLE " + quoteIdent(tableName) + " ALTER COLUMN " + quoteIdent(c.Name) +
+		" COMPUTED BY " + c.ComputedSource + ";"
 }
 
 func columnNullFlagClearDDL(tableName, columnName string) string {
@@ -47,41 +54,30 @@ func columnNullFlagSetDDL(tableName, columnName string) string {
 }
 
 func tableDescriptionUpdateDDL(tableName, description string) string {
-	return "UPDATE RDB$RELATIONS SET RDB$DESCRIPTION = " + sqlLiteral(description) +
+	return "UPDATE RDB$RELATIONS SET RDB$DESCRIPTION = " + sqlNullableLiteral(description) +
 		" WHERE RDB$RELATION_NAME = " + sqlLiteral(tableName) + ";"
 }
 
 func columnDescriptionUpdateDDL(tableName, columnName, description string) string {
-	return "UPDATE RDB$RELATION_FIELDS SET RDB$DESCRIPTION = " + sqlLiteral(description) +
+	return "UPDATE RDB$RELATION_FIELDS SET RDB$DESCRIPTION = " + sqlNullableLiteral(description) +
 		" WHERE RDB$RELATION_NAME = " + sqlLiteral(tableName) + " AND RDB$FIELD_NAME = " + sqlLiteral(columnName) + ";"
 }
 
 func columnDefaultUpdateDDL(tableName, columnName, defaultSource string) string {
-	return "UPDATE RDB$RELATION_FIELDS SET RDB$DEFAULT_SOURCE = " + sqlLiteral(defaultSource) +
+	return "UPDATE RDB$RELATION_FIELDS SET RDB$DEFAULT_SOURCE = " + sqlNullableLiteral(defaultSource) +
 		" WHERE RDB$RELATION_NAME = " + sqlLiteral(tableName) + " AND RDB$FIELD_NAME = " + sqlLiteral(columnName) + ";"
 }
 
-func grantAddDDL(g *schema.Grant) string {
-	target := quoteIdent(g.ObjectName)
-	// EXECUTE is only grantable on procedures, and Firebird's grammar
-	// requires the PROCEDURE keyword there — "GRANT EXECUTE ON "SP_X"" is a
-	// syntax error ("Token unknown"), confirmed against live databases.
-	if g.Privilege == "EXECUTE" {
-		target = "PROCEDURE " + target
-	}
-	return "GRANT " + g.Privilege + " ON " + target + " TO " + quoteIdent(g.UserOrRole) + ";"
-}
-
-// columnDefinition renders one column's definition as used inside CREATE
-// TABLE and ALTER TABLE ADD: "name TYPE-or-DOMAIN [DEFAULT ...] [NOT NULL]",
-// or "name COMPUTED BY (expr)" for a computed column.
+// columnDefinition renders one column's definition as used inside CREATE TABLE
+// and ALTER TABLE ADD:
+//   "name TYPE-or-DOMAIN [DEFAULT ...] [NOT NULL] [COLLATE ...]"
+// or
+//   "name COMPUTED BY (expr)".
 func columnDefinition(c *schema.Column) string {
 	var b strings.Builder
 	b.WriteString(quoteIdent(c.Name) + " ")
 
 	if c.ComputedSource != "" {
-		// RDB$COMPUTED_SOURCE stores just the parenthesized expression,
-		// e.g. "(AMOUNT || ' total')" — no "COMPUTED BY" wrapper included.
 		b.WriteString("COMPUTED BY " + c.ComputedSource)
 		return b.String()
 	}
@@ -98,9 +94,13 @@ func columnDefinition(c *schema.Column) string {
 	if c.NotNull {
 		b.WriteString(" NOT NULL")
 	}
+	b.WriteString(collationClause(c.CharSetID, c.CollationID, c.CollationName))
 	return b.String()
 }
 
-func tableDropDDL(tableName string) string {
-	return "DROP TABLE " + quoteIdent(tableName) + ";"
+func sqlNullableLiteral(s string) string {
+	if s == "" {
+		return "NULL"
+	}
+	return sqlLiteral(s)
 }
